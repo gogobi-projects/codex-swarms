@@ -337,7 +337,11 @@ def generate(base, state, task, args):
         if previous["report"]:
             for name in targets(previous):
                 if name not in paths and name not in related and name.endswith((".html", ".css", ".js")):
-                    related[name] = excerpt(read(Path.cwd(), name).decode(), task["assignment"])
+                    source = read(Path.cwd(), name).decode()
+                    if name.endswith(".html") and any(p.endswith(".css") for p in paths) and len(source) <= 6000:
+                        related[name] = source
+                    else:
+                        related[name] = excerpt(source, task["assignment"])
     prompt = json.dumps(dict(related_read_only=dict(list(related.items())[:3]), goal_context_only=state["goal"], team=task["brief"], task=task["assignment"],
                              previous=history)) + "\nImplement only the task for the editable files. Use related files solely for matching IDs and interfaces. Never run commands."
     pool = routes(args)
@@ -372,6 +376,10 @@ def generate(base, state, task, args):
                     note = f"{'direct_edit' if direct else 'Aider'} {route[0]} attempt {attempt+1}, {args.test} checks: " + ", ".join(paths)
                     return patch, note[:500]
                 except (ValueError, SyntaxError, subprocess.TimeoutExpired) as error:
+                    if (str(error) == "No changes returned" and attempt == 0 and
+                            sum(len(read(root, p)) for p in paths) <= 24000):
+                        # Verify against HEAD only when the original files were untouched.
+                        raise
                     numbered = isinstance(error, PatchMismatch) or "output truncated" in str(error)
                     direct = direct or isinstance(error, (AdapterError, subprocess.TimeoutExpired)) and len(pool) == 1 and route[1] == "OPENROUTER_API_KEY"
                     reason = ("worker timeout" if isinstance(error, subprocess.TimeoutExpired)
@@ -456,9 +464,20 @@ def execute(db, args, api):
             for t in state["tasks"]:
                 if t["report"] is None and len(recovery.failures(db, t)) >= recovery.LIMIT:
                     recovery.record(db, t, "reset", "Explicit retry budget renewal")
-    with db:
-        db.execute("UPDATE missions SET verdict=NULL WHERE id=?", (mid,))
     remaining = getattr(args, "rounds", 1)
+    prefix = f"REJECTED {head} "
+    saved = state.get("verdict") or ""
+    if remaining and saved.startswith(prefix) and not api.pending(state):
+        print("Using saved rejection for this commit. Scheduling corrections.", flush=True)
+        rows = quality.revisions(api, state, saved[len(prefix):])
+        with db:
+            db.executemany("INSERT INTO tasks(mission,team,brief,assignment) VALUES(?,?,?,?)", rows)
+            db.execute("UPDATE missions SET verdict=NULL WHERE id=?", (mid,))
+        remaining -= 1
+        state = api.memory(db, mid)
+    else:
+        with db:
+            db.execute("UPDATE missions SET verdict=NULL WHERE id=?", (mid,))
     while True:
         head = integrate(db, args, api, state, root, mid, head)
         state = api.memory(db, mid)

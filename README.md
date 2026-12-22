@@ -1,6 +1,12 @@
-# Codex Swarms v0.4
+# Codex Swarms v0.4.1
 
 Give a clean Git project a goal. Codex proposes up to three teams. One Gemini request per team creates up to three tasks each. Aider edits files using cloud models. The scheduler checks the results, commits them to a local swarm branch and records progress in SQLite. No automatic push or merge.
+
+## Resuming a rejected build
+
+With correction rounds available and no pending tasks, resume uses the saved rejection for the current commit to schedule the first correction immediately. Use --rounds 0 to request a fresh inspection instead. Browser failures return directly for correction. Codex must still approve the passing build. The expense tracker check measures form controls against the phone viewport and clipping ancestors before interaction and after reload. CSS workers can see related HTML in full up to 6,000 characters.
+
+For small existing files (up to 24 KB combined), a direct worker reporting no changes goes straight to Gemini verification. A failed verification still requires correction.
 
 ## Fast mode and timing
 

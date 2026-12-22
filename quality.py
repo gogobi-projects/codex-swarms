@@ -56,6 +56,37 @@ def inspect_patch(api, state, task, patch, note):
                                   checks=note, diff=text)))
 
 
+# Check before any Playwright action can auto-scroll a hidden overflow container.
+CONTROL_BOUNDS = """elements => elements.map(el => {
+    const rect = el.getBoundingClientRect();
+    let left = 0, right = document.documentElement.clientWidth;
+    for (let node = el.parentElement; node; node = node.parentElement) {
+        if (getComputedStyle(node).overflowX === "visible") continue;
+        const box = node.getBoundingClientRect();
+        left = Math.max(left, box.left + node.clientLeft);
+        right = Math.min(right, box.left + node.clientLeft + node.clientWidth);
+    }
+    return {name: el.name || el.id || el.tagName, x: rect.left, end: rect.right,
+            left, right, visible: rect.width > 0 && rect.height > 0 &&
+                getComputedStyle(el).visibility === "visible"};
+})"""
+
+
+def mobile_controls(page):
+    controls = page.locator("form").first.locator(
+        'input:not([type=hidden]), select, textarea, button')
+    boxes = controls.evaluate_all(CONTROL_BOUNDS)
+    clipped = [b["name"][:40] for b in boxes if not b["visible"] or
+               b["x"] < b["left"] - 1 or b["end"] > b["right"] + 1]
+    if clipped:
+        return ("At 390px these form controls are clipped or hidden: " + ", ".join(clipped[:6]) +
+                ". Fix the layout CSS. Use a single minmax(0,1fr) mobile column. Reset desktop "
+                "grid-column and grid-row placement on every direct child, including history, "
+                "to avoid implicit tracks. Use min-width:0 and border-box sizing. Only the history "
+                "table wrapper may scroll horizontally. Do not mask overflow on the page.")
+    return None
+
+
 def tracker(page):
     # Exercise an empty browser profile using dummy transactions only.
     for kind, name, amount in [("income", "SalaryQA", "100"), ("expense", "FoodQA", "25")]:
@@ -111,13 +142,21 @@ def browser_check(folder, expense):
                 page.set_viewport_size(dict(width=width, height=height))
                 if width == 390 and expense:
                     try:
-                        tracker(page)
+                        clipped = mobile_controls(page)
+                        if clipped:
+                            errors.append(clipped)
+                        else:
+                            tracker(page)
+                            clipped = mobile_controls(page)
+                            if clipped:
+                                errors.append(clipped)
                     except (Error, ValueError) as exc:
                         errors.append("Income, expense or reload check failed: " + str(exc)[:200])
                 if not page.locator("body").inner_text().strip():
                     errors.append("Blank page")
                 if page.evaluate("document.documentElement.scrollWidth > innerWidth + 1"):
-                    errors.append(f"Horizontal overflow at {width}px")
+                    errors.append(f"Horizontal overflow at {width}px. Fix grid sizing and "
+                                  "contain scrolling within the table, without clipping controls.")
                 image = folder / f"screen-{width}.png"
                 page.screenshot(path=str(image), animations="disabled")
                 images.append(image)
@@ -136,6 +175,9 @@ def final(api, state, suite):
             images, errors = browser_check(Path(tmp), expense)
         elif expense and "website" in state["goal"].lower():
             errors.append("Missing index.html")
+        if errors:
+            print("Browser checks failed. Skipping Codex until checks pass.", flush=True)
+            return False, " ".join(errors)[:1800]
         print("Codex reviewing integrated changes", flush=True)
         evidence = dict(goal=state["goal"], base=state["base"], checks=suite,
                         errors=errors, screenshots=len(images), expense_probe=bool(images and expense),
@@ -168,6 +210,10 @@ def revisions(api, state, feedback):
         if len(names) != 1 or any(workers.targets({"assignment": r[3]}) == names for r in result):
             raise ValueError("Expected one unique file per revision assignment")
         scope = f"Revision for {names[0]} only. Other files are read-only context."
+        if names[0].endswith(".css") and "390px" in feedback:
+            scope += (" Check the 390px media query for implicit grid columns from desktop "
+                      "spans or explicit placement. Reset child grid placement for one column. "
+                      "Keep controls reachable without hiding overflow.")
         result.append((state["id"], owners[names[0]]["team"], scope, assignment))
     return result
 

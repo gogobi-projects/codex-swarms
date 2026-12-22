@@ -21,6 +21,32 @@ class Gates(unittest.TestCase):
             ok, _ = quality.final(api, dict(goal="website", base="abc", tasks=[]), "syntax")
             self.assertFalse(ok)
 
+            api.commander.assert_not_called()
+
+    def test_mobile_clipping(self):
+        import json
+        import subprocess
+        script = """
+        const document = {documentElement:{clientWidth:390}};
+        const getComputedStyle = el => el;
+        const panel = {overflowX:'hidden',clientLeft:0,clientWidth:350,
+          getBoundingClientRect:()=>({left:10})};
+        const field = (left,parentElement=null)=>({name:'amount',visibility:'visible',
+          parentElement,getBoundingClientRect:()=>({left,right:left+100,width:100,height:40})});
+        const measure = """ + quality.CONTROL_BOUNDS + """;
+        console.log(JSON.stringify(measure([field(20,panel),field(280,panel),field(400)])));
+        """
+        boxes = json.loads(subprocess.check_output(["node", "-e", script]))
+        page = Mock()
+        locator = page.locator.return_value.first.locator.return_value
+        for i, box in enumerate(boxes):
+            locator.evaluate_all.return_value = [box]
+            result = quality.mobile_controls(page)
+            if i:
+                self.assertIn("amount", result)
+            else:
+                self.assertIsNone(result)
+
     def test_scope(self):
         with patch("swarm.leader", return_value='{"tasks":["unrelated.js | edit"]}'), \
                 self.assertRaisesRegex(ValueError, "scope"):

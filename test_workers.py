@@ -38,6 +38,31 @@ class Integration(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
 
+    def test_noop_goes_to_verification_once(self):
+        Path("a.py").write_text("x=1")
+        swarm.git("add", "a.py")
+        swarm.git("commit", "-m", "source")
+        task = dict(id=1, assignment="a.py | library", brief="lib", report=None)
+        with patch.dict(os.environ, SWARM_DIRECT="1"), patch(
+                "workers.request_file", return_value={"a.py": []}) as request:
+            with self.assertRaisesRegex(ValueError, "No changes returned"):
+                workers.worker("HEAD", dict(goal="demo", tasks=[task]), task, self.args)
+            request.assert_called_once()
+
+    def test_resume_saved_rejection(self):
+        self.args.rounds = 0
+        with patch("workers.edit", side_effect=lambda r,p,*a: (r/p[0]).write_text("x=1")), patch(
+                "quality.final", return_value=(False, "fix a")), self.assertRaisesRegex(ValueError, "exhausted"):
+            workers.execute(self.db, self.args, swarm)
+        self.args.action, self.args.mission, self.args.rounds = "resume", 1, 1
+        with patch("quality.revisions", return_value=[(1,1,"scope","a.py | fix")]) as revise, patch(
+                "workers.edit", side_effect=lambda r,p,*a: (r/p[0]).write_text("x=2")), patch(
+                "quality.final", return_value=(True, "ok")) as final:
+            workers.execute(self.db, self.args, swarm)
+            final.assert_called_once()
+            self.assertEqual(revise.call_args.args[-1], "fix a")
+            self.assertEqual(Path("a.py").read_text(), "x=2")
+
     def test_parallel_retry(self):
         def edit(root, paths, prompt, route):
             path = root / paths[0]
