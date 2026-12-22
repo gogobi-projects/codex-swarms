@@ -233,7 +233,13 @@ def edit(root, paths, prompt, route):
 def worker(base, state, task, args):
     paths = targets(task)
     history = [t["report"][:200] for t in state["tasks"] if t["report"]][-4:]
-    prompt = json.dumps(dict(goal=state["goal"], team=task["brief"], task=task["assignment"],
+    related = {}
+    for previous in state["tasks"]:
+        if previous["report"]:
+            for name in targets(previous):
+                if name not in paths and name.endswith((".html", ".css", ".js")):
+                    related[name] = read(Path.cwd(), name).decode()[:3000]
+    prompt = json.dumps(dict(related_read_only=dict(list(related.items())[:3]), goal=state["goal"], team=task["brief"], task=task["assignment"],
                              previous=history)) + "\nEdit only supplied files. Never run commands."
     pool = routes(args)
     with tempfile.TemporaryDirectory() as tmp:
@@ -284,6 +290,9 @@ def batch(state, jobs):
 
 
 def execute(db, args, api):
+    import quality
+    if not os.getenv("GEMINI_API_KEY") or not os.getenv("GEMINI_MODEL"):
+        raise ValueError("Set Gemini credentials for mandatory review.")
     routes(args)
     if not direct_mode() and not shutil.which("aider"):
         raise ValueError("Install aider-chat first.")
@@ -320,12 +329,52 @@ def execute(db, args, api):
     elif tuple(row) != (api.git("branch", "--show-current"), head):
         raise ValueError(f"Resume from {row[0]} at {row[1]}")
     root = Path.cwd()
+    with db:
+        db.execute("UPDATE missions SET verdict=NULL WHERE id=?", (mid,))
+    remaining = getattr(args, "rounds", 1)
+    while True:
+        head = integrate(db, args, api, state, root, mid, head)
+        state = api.memory(db, mid)
+        check(root, [], args.test)
+        approved, feedback = quality.final(api, state, args.test)
+        if (api.git("rev-parse", "HEAD") != head or api.git("status", "--porcelain") or
+                api.git("branch", "--show-current") != db.execute(
+                    "SELECT branch FROM runs WHERE id=?", (mid,)).fetchone()[0]):
+            raise ValueError("Repository changed during final review. Approval withheld.")
+        verdict = ("APPROVED " if approved else "REJECTED ") + head + " " + feedback
+        with db:
+            db.execute("UPDATE missions SET verdict=? WHERE id=?", (verdict, mid))
+        print(verdict, flush=True)
+        if approved:
+            print("Inspect changes with git diff", state["base"], "HEAD")
+            return
+        if not remaining:
+            raise ValueError("Revision budget exhausted. Mission remains rejected.")
+        remaining -= 1
+        rows = quality.revisions(api, state, feedback)
+        with db:
+            db.executemany("INSERT INTO tasks(mission,team,brief,assignment) VALUES(?,?,?,?)", rows)
+        state = api.memory(db, mid)
+
+
+def integrate(db, args, api, state, root, mid, head):
+    import quality
     while tasks := batch(state, args.jobs):
         print("Dispatching", [t["id"] for t in tasks], flush=True)
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as executor:
             futures = [executor.submit(worker, head, state, task, args) for task in tasks]
             for task, future in zip(tasks, futures):
                 patch, note = future.result()
+                for cycle in range(2):
+                    ok, reason = quality.inspect_patch(api, state, task, patch, note)
+                    if ok:
+                        break
+                    print(f"Gemini rejected task {task['id']}: {reason}", flush=True)
+                    if cycle:
+                        raise ValueError(f"Task {task['id']} blocked by Gemini review.")
+                    revised = dict(task, brief=task["brief"] + "\nRequired correction: " + reason)
+                    patch, note = worker(head, state, revised, args)
+                note += " Gemini approved: " + reason[:180]
                 if (api.git("status", "--porcelain") or api.git("rev-parse", "HEAD") != head
                         or api.git("branch", "--show-current") != db.execute(
                             "SELECT branch FROM runs WHERE id=?", (mid,)).fetchone()[0]):
@@ -343,6 +392,4 @@ def execute(db, args, api):
                     db.execute("UPDATE runs SET head=? WHERE id=?", (head, mid))
                 print(note, flush=True)
         state = api.memory(db, mid)
-    print("Inspect changes with git diff", state["base"], "HEAD")
-    if args.review:
-        print(api.review(db, mid))
+    return head

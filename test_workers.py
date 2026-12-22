@@ -28,6 +28,8 @@ class Integration(unittest.TestCase):
                                     review=False, groq_free=False)
         for mock in (patch.dict(os.environ, SWARM_DIRECT="0", OPENROUTER_API_KEY="fake", GEMINI_API_KEY="fake",
                                 GEMINI_MODEL="fake", GROQ_API_KEY="fake"),
+                     patch("quality.inspect_patch", return_value=(True, "verified")),
+                     patch("quality.final", return_value=(True, "verified")),
                      patch("workers.shutil.which", return_value="aider"),
                      patch("swarm.commander", return_value='{"teams":["lib","ui"]}'),
                      patch("swarm.leader", side_effect=['{"tasks":["a.py | library"]}',
@@ -125,3 +127,28 @@ class Integration(unittest.TestCase):
             workers.execute(self.db, self.args, swarm)
             aider.assert_not_called()
             self.assertIsNone(swarm.pending(swarm.memory(self.db, 1)))
+
+    def test_both_revision_levels(self):
+        self.args.jobs = 1
+        def edit(root, paths, prompt, route):
+            (root / paths[0]).write_text("x=" + str(edit.count))
+            edit.count += 1
+        edit.count = 1
+        with patch("workers.edit", side_effect=edit), \
+                patch("quality.inspect_patch", side_effect=[(False,"fix"), (True,"ok"),
+                                                          (True,"ok"), (True,"ok")]), \
+                patch("quality.final", side_effect=[(False,"bad layout"), (True,"good")]), \
+                patch("quality.revisions", return_value=[(1,1,"fix","a.py | revise")]):
+            workers.execute(self.db, self.args, swarm)
+        state = swarm.memory(self.db, 1)
+        self.assertEqual(len(state["tasks"]), 3)
+        self.assertTrue(state["verdict"].startswith("APPROVED "))
+        self.assertEqual(Path("a.py").read_text(), "x=4")
+
+    def test_revision_limit(self):
+        self.args.rounds = 0
+        with patch("workers.edit", side_effect=lambda r,p,*a: (r/p[0]).write_text("x=1")), \
+                patch("quality.final", return_value=(False, "missing feature")), \
+                self.assertRaisesRegex(ValueError, "exhausted"):
+            workers.execute(self.db, self.args, swarm)
+        self.assertTrue(swarm.memory(self.db, 1)["verdict"].startswith("REJECTED "))

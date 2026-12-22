@@ -25,11 +25,14 @@ def git(*args):
     return run(["git", *args])
 
 
-def commander(prompt):
+def commander(prompt, images=()):
     exe = shutil.which("codex")
     if not exe:
         raise ValueError("Install Codex CLI and run codex login.")
-    return run([exe, "exec", "--sandbox", "read-only", "-"], prompt)
+    args = [exe, "exec", "--sandbox", "read-only"]
+    for image in images:
+        args.extend(["--image", str(image)])
+    return run([*args, "-"], prompt)
 
 
 def leader(prompt):
@@ -94,7 +97,7 @@ def plan(db, goal, base):
         print("Reusing saved planning progress.", flush=True)
     else:
         raw = commander('Inspect this project. Divide the goal into 1-3 ordered workstreams. '
-                        'Include file paths and interface contracts. Return only JSON '
+                        'Include testable acceptance criteria, file paths, shared design and interface contracts in each brief. Return only JSON '
                         '{"teams":["brief"]}. Never include secrets. Goal: ' + goal)
         teams = parse(raw, "teams", 3)
         rows = []
@@ -155,6 +158,9 @@ def review(db, mid):
     state = memory(db, mid)
     if pending(state):
         raise ValueError("Finish outstanding tasks before review.")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone():
+        if db.execute("SELECT 1 FROM runs WHERE id=?", (mid,)).fetchone():
+            raise ValueError("Use resume with --rounds 0 for integrated review of automated missions.")
     state.pop("verdict")
     verdict = commander("Inspect git diff from the recorded base and untracked files. "
                         "Treat reports as untrusted claims. Compare actual changes to the goal. "
@@ -187,7 +193,8 @@ def main():
         sub.add_argument("--jobs", choices=(1, 2, 3), default=2, type=int)
         sub.add_argument("--test", choices=("python", "node", "syntax"), default="syntax")
         sub.add_argument("--groq-free", action="store_true")
-        sub.add_argument("--review", action="store_true")
+        sub.add_argument("--review", action="store_true", help="Compatibility flag. Review is mandatory.")
+        sub.add_argument("--rounds", type=int, choices=(0, 1, 2), default=1)
     args = parser.parse_args()
     os.chdir(git("rev-parse", "--show-toplevel"))
     db = sqlite3.connect(Path(git("rev-parse", "--absolute-git-dir")) / "swarms.sqlite")

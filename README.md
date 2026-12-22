@@ -1,6 +1,33 @@
-# Codex Swarms
+# Codex Swarms v0.2
 
 Give a clean Git project a goal. Codex proposes up to three teams. One Gemini request per team creates up to three tasks each. Aider edits files using cloud models. The scheduler checks the results, commits them to a local swarm branch and records progress in SQLite. No automatic push or merge.
+
+## Upgrade an existing mission
+
+From the existing target repository on its swarm branch, with the API keys set, use PowerShell.
+
+```powershell
+git -C "$HOME\Documents\codex-swarms" pull --ff-only
+python -m pip install "playwright>=1.48"
+python -m playwright install chromium
+$swarm = "$HOME\Documents\codex-swarms\swarm.py"
+$env:SWARM_DIRECT = "1"
+python $swarm resume 1 --jobs 1 --rounds 1
+```
+
+Completed v0.1 tasks stay committed. Resume evaluates their integrated result and sends any new patches through Gemini before committing. Each rejected patch gets one fresh worker revision. A second rejection pauses integration. Codex evaluates the combined result. Only explicit approval with passing automated checks yields APPROVED for that commit. A rejection queues up to three scoped fixes per round. The default is one correction round, with a maximum of two. Use --rounds 0 for final inspection without automatic follow-up assignments. Pending tasks still run. Status shows the last verdict and commit. A resume may incur new review charges even on unchanged code.
+
+## Browser checks
+
+For static apps with index.html in the root, Playwright loads tracked assets at a synthetic origin in a fresh Chromium context. It blocks external asset requests and checks blank pages, JS exceptions and horizontal overflow. Codex gets desktop and mobile viewport screenshots. Goals containing "expense tracker" also get a form test for income, expense, reload persistence and a visible net of 75. It assumes a standard form, select and number input. Custom controls, server apps and external dependencies can fail these checks. Other projects need their own functional suites. Browser automation is not a security sandbox. Review only trusted projects.
+
+Run the optional browser fixture from the controller folder after installing Chromium.
+
+```powershell
+$env:SWARM_BROWSER_TEST = "1"
+python -m unittest test_quality.Gates.test_browser -v
+Remove-Item Env:SWARM_BROWSER_TEST
+```
 
 ## Windows quick start
 
@@ -8,6 +35,8 @@ Use PowerShell in the cloned codex-swarms folder. Install Git, Python 3.11–3.1
 
 ```powershell
 git pull --ff-only
+python -m pip install "playwright>=1.48"
+python -m playwright install chromium
 python -m pip install aider-install
 aider-install
 aider --version
@@ -45,9 +74,10 @@ For an existing project, change to its clean Git working directory instead. Use 
 
 - Default worker route is [OpenRouter free](https://openrouter.ai/docs/guides/routing/routers/free-router). The selected model can vary. Supply only OPENROUTER_API_KEY for this route. No paid fallback is configured.
 - Optional: supply GROQ_API_KEY and pass --groq-free to enable GPT-OSS 120B on Groq. Verify your free plan first. This flag cannot detect or prevent charges on a paid Groq account. With both services, the second attempt goes to Groq.
-- Codex and Gemini usage still counts against your plans. The scheduler invokes Codex once for planning and Gemini once per team. Add --review for a final Codex inspection. Worker failures never automatically trigger premium calls. These are invocation limits, not token caps. Aider and Codex may make several requests internally.
+- Codex plans once and reviews each integrated candidate. Gemini plans per team, checks each worker diff and translates final rejections into corrective tasks. Review is mandatory for run and resume. Each review adds usage. No token savings are guaranteed. Retry limits apply per invocation.
+- Set $env:SWARM_DIRECT = "1" for direct free OpenRouter edits without Aider. Workers also receive short excerpts of previously completed HTML, CSS and JS files. Worker diffs go to Gemini. Codex receives screenshots for root index.html projects.
 - Default --jobs 2, range 1–3. One task per team can run concurrently. Teams should be independent. Use --jobs 1 for ordered dependencies. Each worker gets its assignment, team brief, goal, four short prior reports and up to five assigned files totaling 48 KB. Each gets two attempts. Small self-contained edits work best.
-- Default checks require nonempty files, compile Python, parse JSON and run node --check for JS files. HTML and CSS get no functional checks. For real suites install Docker, pull python:3.12-slim or node:22-slim, and add --test python or --test node. Python uses unittest discovery under tests/ and Node uses node --test. Use standard-library projects. The container has a read-only tracked snapshot, no network and a 60-second test limit. New tests can pass without proving the goal. Review the diff.
+- Default checks require nonempty files, compile Python, parse JSON and run node --check for JS files. Root index.html projects also get browser checks described above. For real suites install Docker, pull python:3.12-slim or node:22-slim, and add --test python or --test node. Python uses unittest discovery under tests/ and Node uses node --test. Use standard-library projects. The container has a read-only tracked snapshot, no network and a 60-second test limit. New tests can pass without proving the goal. Review the diff.
 - Workers use detached Git worktrees and temporary editing folders. Only assigned files are copied back. Worktrees are not security sandboxes. Use trusted repositories without secrets. Assigned sources and some diagnostics go to external model providers. Git hooks and local tools run as you. Shared memory is plaintext under the Git metadata directory. Close the terminal after use to clear session keys.
 
 ## Recovery and inspection
@@ -58,7 +88,7 @@ Replace 1 with the mission ID printed by run. Use the same test and routing opti
 python $swarm list
 python $swarm status 1
 python $swarm resume 1 --jobs 1
-python $swarm review 1
+python $swarm resume 1 --rounds 0
 ```
 
 The original manual workflow remains available through plan, next, report and review. Use resume on a new untouched plan only if assignments follow the format `a.py,b.py | instructions`. Older free-form plans require manual completion. Avoid mixing manual reports with automatic runs. If a commit fails or you interrupt integration, inspect git status before continuing.
