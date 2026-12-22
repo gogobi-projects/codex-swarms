@@ -1,4 +1,4 @@
-# Codex Swarms v0.2
+# Codex Swarms v0.3
 
 Give a clean Git project a goal. Codex proposes up to three teams. One Gemini request per team creates up to three tasks each. Aider edits files using cloud models. The scheduler checks the results, commits them to a local swarm branch and records progress in SQLite. No automatic push or merge.
 
@@ -15,7 +15,15 @@ $env:SWARM_DIRECT = "1"
 python $swarm resume 1 --jobs 1 --rounds 1
 ```
 
-Completed v0.1 tasks stay committed. Resume evaluates their integrated result and sends any new patches through Gemini before committing. Each rejected patch gets one fresh worker revision. A second rejection pauses integration. Codex evaluates the combined result. Only explicit approval with passing automated checks yields APPROVED for that commit. A rejection queues up to three scoped fixes per round. The default is one correction round, with a maximum of two. Use --rounds 0 for final inspection without automatic follow-up assignments. Pending tasks still run. Status shows the last verdict and commit. A resume may incur new review charges even on unchanged code.
+Completed v0.1 tasks stay committed. Resume evaluates their integrated result and sends any new patches through Gemini before committing. Rejected patches go through the recovery process below. Codex evaluates the combined result. Only explicit approval with passing automated checks yields APPROVED for that commit. A rejection queues up to three scoped fixes per round. The default is one correction round, with a maximum of two. Use --rounds 0 for final inspection without automatic follow-up assignments. Pending tasks still run. Status shows the last verdict and commit. A resume may incur new review charges even on unchanged code.
+
+## Recovery after worker rejection
+
+The scheduler records failed submissions in the local SQLite database. The first rejection supplies corrective feedback. The second asks Gemini to rewrite the assignment. The third requests smaller tasks. The fourth starts a fresh worker with an alternate strategy. Workers can share the same model provider. The fifth asks Codex for a recovery plan. At six failures the affected task and its descendants pause, sharing one limit. Independent teams on disjoint files can still commit. This budget is separate from --rounds, which controls integrated revisions.
+
+A manager may identify a correct subset after repeated rejection. A separate Gemini review must approve the complete patch against that narrower scope before any partial commit. Remaining work is queued or added to a pending file owner. The final browser and Codex checks still apply. Automated recovery cannot guarantee convergence. Provider, configuration and invalid planning errors may pause a task early. Gemini retries temporary server failures. Resuming starts new worker attempts and can incur more review usage.
+
+Use `python $swarm status 1` for history. Normal resume preserves recovery counts. Only after inspecting a persistent blocker, use `python $swarm resume 1 --jobs 1 --retry-blocked` to renew exhausted budgets. Earlier versions did not save individual rejected patches or retry counts. Upgrades start counting from the first new failure.
 
 ## Browser checks
 

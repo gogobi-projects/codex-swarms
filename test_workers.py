@@ -30,6 +30,7 @@ class Integration(unittest.TestCase):
                                 GEMINI_MODEL="fake", GROQ_API_KEY="fake"),
                      patch("quality.inspect_patch", return_value=(True, "verified")),
                      patch("quality.final", return_value=(True, "verified")),
+                     patch("workers.urllib.request.urlopen", side_effect=AssertionError("Unexpected network request")),
                      patch("workers.shutil.which", return_value="aider"),
                      patch("swarm.commander", return_value='{"teams":["lib","ui"]}'),
                      patch("swarm.leader", side_effect=['{"tasks":["a.py | library"]}',
@@ -175,3 +176,72 @@ class Integration(unittest.TestCase):
         for changes in ([[0,1,"x"]], [[2,3,"x"]], [[1,2,"x"],[2,2,"y"]], [[True,1,"x"]]):
             with self.assertRaises(ValueError):
                 workers.numbered_edit("a\nb", changes)
+
+    def test_partial_then_followup(self):
+        import recovery
+        self.args.jobs = 1
+        def edit(root, paths, prompt, route):
+            path = root / paths[0]
+            path.write_text("x=1\ny=2" if path.exists() else "x=1")
+        def inspect(api, state, task, patch_bytes, note):
+            if task["id"] == 1 and "ANY part" not in task["assignment"]:
+                return False, "missing y"
+            return True, "correct"
+        with patch("workers.edit", side_effect=edit), patch("quality.inspect_patch", side_effect=inspect), \
+                patch("swarm.leader", side_effect=['{"tasks":["a.py | add x and y"]}',
+                    '{"tasks":["b.py | ui"]}', '{"accepted":"x is defined","tasks":["a.py | add y"]}']):
+            workers.execute(self.db, self.args, swarm)
+        state = swarm.memory(self.db, 1)
+        self.assertIn("partial", state["tasks"][0]["report"])
+        self.assertEqual(Path("a.py").read_text(), "x=1\ny=2")
+        self.assertEqual(len(state["tasks"]), 3)
+        self.assertEqual(len(recovery.failures(self.db, state["tasks"][2])), 2)
+        self.assertEqual(swarm.git("rev-list", "--count", "main..HEAD"), "3")
+
+    def test_exhaustion_preserves_independent_work(self):
+        import recovery
+        def inspect(api, state, task, patch_bytes, note):
+            return task["team"] == 2, "missing feature"
+        plan = '{"tasks":["a.py | retry x"]}'
+        with patch("workers.edit", side_effect=lambda r,p,*a: (r/p[0]).write_text("x=1")), \
+                patch("workers.direct_edit", side_effect=lambda r,p,*a: (r/p[0]).write_text("x=1")), \
+                patch("quality.inspect_patch", side_effect=inspect), \
+                patch("swarm.leader", side_effect=[plan,'{"tasks":["b.py | ui"]}',plan,plan,plan]), \
+                patch("swarm.commander", side_effect=['{"teams":["lib","ui"]}',plan]) as codex:
+            with self.assertRaisesRegex(ValueError,"paused"):
+                workers.execute(self.db, self.args, swarm)
+            self.assertEqual(codex.call_count, 2)
+        self.assertTrue(Path("b.py").exists())
+        self.assertFalse(Path("a.py").exists())
+        self.args.action, self.args.mission = "resume", 1
+        with patch("workers.worker") as worker, self.assertRaisesRegex(ValueError,"paused"):
+            workers.execute(self.db, self.args, swarm)
+        worker.assert_not_called()
+        self.args.retry_blocked = True
+        with patch("workers.edit", side_effect=lambda r,p,*a: (r/p[0]).write_text("x=1")):
+            workers.execute(self.db, self.args, swarm)
+        self.assertTrue(Path("a.py").exists())
+        self.assertEqual(recovery.history(self.db,1)[-1]["action"], "reset")
+
+    def test_failed_partial_verification(self):
+        import recovery
+        recovery.setup(self.db)
+        task = dict(mission=1, id=1, team=1, report=None, assignment="a.py | x and y")
+        with self.db:
+            recovery.record(self.db, task, "failed", "missing")
+        with patch("swarm.leader", return_value='{"accepted":"x","tasks":["a.py | fix y"]}'), \
+                patch("quality.inspect_patch", return_value=(False,"unsafe")):
+            action, _ = recovery.handle(self.db, swarm, dict(goal="demo",tasks=[task]),
+                                        task, "missing", b"diff", "note")
+        self.assertEqual(action, "retry")
+
+    def test_redirect_pending_owner(self):
+        import recovery
+        recovery.setup(self.db)
+        mid = swarm.plan(self.db, "demo", "base")
+        task = swarm.memory(self.db, mid)["tasks"][0]
+        with self.db:
+            recovery.apply_plan(self.db, task, [(2,"scope","b.py | correct row order")], True)
+        tasks = swarm.memory(self.db, mid)["tasks"]
+        self.assertEqual(len(tasks), 2)
+        self.assertIn("correct row order", tasks[1]["assignment"])

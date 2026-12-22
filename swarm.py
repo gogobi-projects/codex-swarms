@@ -190,6 +190,7 @@ def main():
             sub.add_argument("goal")
         else:
             sub.add_argument("mission", type=int)
+            sub.add_argument("--retry-blocked", action="store_true", help="Renew exhausted task recovery budgets")
         sub.add_argument("--jobs", choices=(1, 2, 3), default=2, type=int)
         sub.add_argument("--test", choices=("python", "node", "syntax"), default="syntax")
         sub.add_argument("--groq-free", action="store_true")
@@ -213,7 +214,10 @@ def main():
         for row in db.execute("SELECT id,goal FROM missions ORDER BY id DESC"):
             print(*row)
     elif args.action == "status":
-        print(json.dumps(memory(db, args.mission), indent=2, ensure_ascii=False))
+        import recovery
+        state = memory(db, args.mission)
+        state["recovery"] = recovery.history(db, args.mission)
+        print(json.dumps(state, indent=2, ensure_ascii=False))
     elif args.action == "next":
         print(handoff(memory(db, args.mission)))
     elif args.action == "report":

@@ -290,12 +290,16 @@ def worker(base, state, task, args):
     prompt = json.dumps(dict(related_read_only=dict(list(related.items())[:3]), goal_context_only=state["goal"], team=task["brief"], task=task["assignment"],
                              previous=history)) + "\nImplement only the task for the editable files. Use related files solely for matching IDs and interfaces. Never run commands."
     pool = routes(args)
+    if task.get("reassign"):
+        pool.reverse()
+        prompt += "\nFresh assignment. Use a different implementation strategy."
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve() / "job"
         command(".", "worktree", "add", "--detach", str(root), base)
         try:
-            numbered = False
-            direct = direct_mode()
+            numbered = bool(task.get("reassign") and direct_mode())
+            direct = direct_mode() or (task.get("reassign", False) and len(pool) == 1
+                                       and pool[0][1] == "OPENROUTER_API_KEY")
             for attempt in range(2):
                 route = pool[attempt % len(pool)]
                 try:
@@ -309,7 +313,7 @@ def worker(base, state, task, args):
                     patch = command(root, "diff", "--cached", "--binary", "--no-ext-diff")
                     if not patch:
                         raise ValueError("No diff")
-                    note = f"{adapter.__name__ if direct else 'Aider'} {route[0]} attempt {attempt+1}, {args.test} checks: " + ", ".join(paths)
+                    note = f"{'direct_edit' if direct else 'Aider'} {route[0]} attempt {attempt+1}, {args.test} checks: " + ", ".join(paths)
                     return patch, note[:500]
                 except (ValueError, SyntaxError, subprocess.TimeoutExpired) as error:
                     numbered = isinstance(error, PatchMismatch)
@@ -383,6 +387,13 @@ def execute(db, args, api):
         raise ValueError(f"Resume from {row[0]} at {row[1]}")
     root = Path.cwd()
     state = quality.migrate_pending(api, db, state, head)
+    import recovery
+    recovery.setup(db)
+    if getattr(args, "retry_blocked", False):
+        with db:
+            for t in state["tasks"]:
+                if t["report"] is None and len(recovery.failures(db, t)) >= recovery.LIMIT:
+                    recovery.record(db, t, "reset", "Explicit retry budget renewal")
     with db:
         db.execute("UPDATE missions SET verdict=NULL WHERE id=?", (mid,))
     remaining = getattr(args, "rounds", 1)
@@ -413,22 +424,56 @@ def execute(db, args, api):
 
 def integrate(db, args, api, state, root, mid, head):
     import quality
-    while tasks := batch(state, args.jobs):
+    import recovery
+    paused = set()
+    while True:
+        ready = recovery.eligible(db, state, paused)
+        tasks = batch(dict(state, tasks=ready), args.jobs)
+        if not tasks:
+            blocked = [t["id"] for t in state["tasks"] if t["report"] is None]
+            if blocked:
+                raise ValueError(f"Mission paused. Pending tasks {blocked}. See status for recovery history.")
+            return head
         print("Dispatching", [t["id"] for t in tasks], flush=True)
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as executor:
-            futures = [executor.submit(worker, head, state, task, args) for task in tasks]
+            futures = []
+            for task in tasks:
+                previous = recovery.failures(db, task)
+                job = dict(task, reassign=len(previous) >= 4)
+                if previous:
+                    job["brief"] += "\nPrevious blockers (historical context only): " + previous[-1][:400]
+                futures.append(executor.submit(worker, head, state, job, args))
             for task, future in zip(tasks, futures):
-                patch, note = future.result()
-                for cycle in range(2):
-                    ok, reason = quality.inspect_patch(api, state, task, patch, note)
-                    if ok:
-                        break
-                    print(f"Gemini rejected task {task['id']}: {reason}", flush=True)
-                    if cycle:
-                        raise ValueError(f"Task {task['id']} blocked by Gemini review.")
-                    revised = dict(task, brief=task["brief"] + "\nRequired correction: " + reason)
-                    patch, note = worker(head, state, revised, args)
-                note += " Gemini approved: " + reason[:180]
+                current = db.execute("SELECT assignment FROM tasks WHERE id=?", (task["id"],)).fetchone()
+                if current[0] != task["assignment"]:
+                    print(f"Redispatching task {task['id']} with updated scope.", flush=True)
+                    continue
+                patch, note, rows = b"", "", []
+                try:
+                    try:
+                        patch, note = future.result()
+                    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                        reason = str(exc)[:500]
+                        if any(k in reason.lower() for k in ("quota", "http 401", "http 402", "http 403", "http 429")):
+                            raise ValueError(reason)
+                        ok = False
+                    else:
+                        ok, reason = quality.inspect_patch(api, state, task, patch, note)
+                    if not ok:
+                        action, rows = recovery.handle(db, api, state, task, reason, patch, note)
+                        if action == "pause":
+                            paused.add(task["id"])
+                        if action != "partial":
+                            continue
+                        note += " Gemini verified partial work. Follow-ups queued."
+                    else:
+                        note += " Gemini approved: " + reason[:180]
+                except (ValueError, OSError, subprocess.SubprocessError, KeyError, IndexError) as exc:
+                    paused.add(task["id"])
+                    with db:
+                        recovery.record(db, task, "paused", str(exc))
+                    print(f"Task {task['id']} paused: {exc}", flush=True)
+                    continue
                 if (api.git("status", "--porcelain") or api.git("rev-parse", "HEAD") != head
                         or api.git("branch", "--show-current") != db.execute(
                             "SELECT branch FROM runs WHERE id=?", (mid,)).fetchone()[0]):
@@ -442,8 +487,9 @@ def integrate(db, args, api, state, root, mid, head):
                 api.git("commit", "-m", f"Swarm {mid} task {task['id']}")
                 head = api.git("rev-parse", "HEAD")
                 with db:
+                    if rows:
+                        recovery.apply_plan(db, task, rows, True)
                     db.execute("UPDATE tasks SET report=? WHERE id=?", (note+" "+head, task["id"]))
                     db.execute("UPDATE runs SET head=? WHERE id=?", (head, mid))
                 print(note, flush=True)
         state = api.memory(db, mid)
-    return head
