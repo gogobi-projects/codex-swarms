@@ -1,6 +1,6 @@
 # Codex Swarms
 
-Give a clean Git project a goal. Codex proposes up to three teams. One Gemini Pro request per team creates up to three tasks each. Aider edits files using cloud models. The scheduler checks the results, commits them to a local swarm branch and records progress in SQLite. No automatic push or merge.
+Give a clean Git project a goal. Codex proposes up to three teams. One Gemini request per team creates up to three tasks each. Aider edits files using cloud models. The scheduler checks the results, commits them to a local swarm branch and records progress in SQLite. No automatic push or merge.
 
 ## Windows quick start
 
@@ -16,7 +16,7 @@ python -m unittest -v
 $swarm = (Resolve-Path .\swarm.py).Path
 ```
 
-If the installer changed PATH, reopen PowerShell in this folder. Create a key at [OpenRouter](https://openrouter.ai/settings/keys) and a fresh [Gemini key](https://aistudio.google.com/api-keys). Check Gemini pricing and select an available Pro text model in your project. The model ID below is an example.
+If the installer changed PATH, reopen PowerShell in this folder. Create a key at [OpenRouter](https://openrouter.ai/settings/keys) and a fresh [Gemini key](https://aistudio.google.com/api-keys). Check Gemini pricing and select an available Pro or Flash text model in your project. The model ID below is an example.
 
 ```powershell
 function Read-SwarmKey($label) {
@@ -25,7 +25,7 @@ function Read-SwarmKey($label) {
 }
 $env:OPENROUTER_API_KEY = Read-SwarmKey "OpenRouter key"
 $env:GEMINI_API_KEY = Read-SwarmKey "Gemini key"
-$env:GEMINI_MODEL = "gemini-3.1-pro-preview"
+$env:GEMINI_MODEL = "gemini-3.5-flash-lite"
 ```
 
 Keep that window open. Create a separate demo repository so the swarm never edits its own installation.

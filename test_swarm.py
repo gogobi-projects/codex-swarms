@@ -76,3 +76,11 @@ class Workflow(unittest.TestCase):
             self.assertNotIn("GEMINI_API_KEY", run.call_args.kwargs["env"])
             self.assertIn("read-only", run.call_args.args[0])
             self.assertEqual(run.call_args.kwargs["input"], "goal")
+
+    def test_flash_quota(self):
+        error = swarm.urllib.error.HTTPError("url", 429, "quota", {}, None)
+        with patch.dict("os.environ", GEMINI_API_KEY="fake", GEMINI_MODEL="gemini-3.5-flash-lite"), \
+                patch("urllib.request.urlopen", side_effect=error) as send:
+            with self.assertRaisesRegex(ValueError, "Gemini gemini-3.5-flash-lite HTTP 429"):
+                swarm.leader("brief")
+            send.assert_called_once()

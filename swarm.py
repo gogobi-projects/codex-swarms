@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 
 
@@ -33,15 +34,21 @@ def commander(prompt):
 def leader(prompt):
     key = os.environ.get("GEMINI_API_KEY")
     model = os.environ.get("GEMINI_MODEL", "")
-    if not key or not re.fullmatch(r"gemini-[a-z0-9.-]*-pro(?:-[a-z0-9.-]+)?", model):
-        raise ValueError("Set GEMINI_API_KEY and GEMINI_MODEL to an available Gemini Pro model ID.")
+    if not key or not re.fullmatch(r"gemini-[a-z0-9.-]*-(?:pro|flash)(?:-[a-z0-9.-]+)?", model):
+        raise ValueError("Set GEMINI_API_KEY and GEMINI_MODEL to an available Gemini Pro or Flash model ID.")
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     body = {"contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"responseMimeType": "application/json"}}
     request = urllib.request.Request(url, json.dumps(body).encode(),
                                      {"x-goog-api-key": key, "Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=120) as response:
-        parts = json.load(response)["candidates"][0]["content"]["parts"]
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            parts = json.load(response)["candidates"][0]["content"]["parts"]
+    except urllib.error.HTTPError as exc:
+        if exc.code != 429:
+            raise ValueError(f"Gemini {model} HTTP {exc.code}. Check key and model access.") from exc
+        raise ValueError(f"Gemini {model} HTTP 429 during planning. Check project quota "
+                         "in AI Studio. No workers started. No automatic retry.") from exc
     return "".join(p.get("text", "") for p in parts if not p.get("thought"))
 
 
