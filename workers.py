@@ -314,6 +314,11 @@ def request_file(name, files, prompt, route, numbered=False):
             raise ValueError("Flash retry requires a supported Flash-Lite model")
         raw = swarm.leader("\n".join(m["content"] for m in body["messages"]), stage="Flash worker")
         return json.loads(raw)
+    opts = routing.options()
+    if not opts.get("reasoning", body["model"] == routing.FREE):
+        body.pop("reasoning")
+    cap = min(cap, opts.get("cap", cap))
+    routing.throttle.wait()
     try:
         with metrics.reservation(cap) as ticket, metrics.measure("OpenRouter worker") as row:
             body["max_tokens"] = ticket["cap"]
@@ -321,8 +326,15 @@ def request_file(name, files, prompt, route, numbered=False):
                 json.dumps(body).encode(), {"Content-Type":"application/json",
                 "Authorization":"Bearer " + os.environ[route[1]]})
             row["route"] = body["model"]
-            with routing.fetch(req) as response:
-                result = json.load(response)
+            try:
+                with routing.fetch(req) as response:
+                    result = json.load(response)
+            except urllib.error.HTTPError as exc:
+                row["status"] = exc.code
+                if exc.code in (400,401,402,403,404,429):
+                    # Rejected before generation. Keep the call charge.
+                    ticket["used"] = row["output"] = 0
+                raise
             metrics.router(row, result)
             metrics.account(ticket, row)
         if "error" in result:
@@ -337,9 +349,18 @@ def request_file(name, files, prompt, route, numbered=False):
         raw = choice["message"]["content"].strip()
         return json.loads(raw.removeprefix("```json").removeprefix("```").removesuffix("```"))
     except urllib.error.HTTPError as exc:
+        headers = exc.headers or {}
         exc.close()
-        hint = {401: "check key", 402: "check key limits", 403: "check access policy",
-                404: "check model availability and privacy settings", 429: "wait for quota reset",
+        if exc.code == 429:
+            delay = routing.throttle.notice(headers)
+            hint = {"daily":"daily limit reported", "upstream":"upstream rate limit"}.get(
+                headers.get("scope"), "rate limit, scope unknown")
+            if headers.get("scope") != "daily":
+                hint += f". Backoff at least {delay}s"
+            raise ValueError(f"OpenRouter HTTP 429: {hint}") from None
+        hint = {400: "request rejected" + (" ("+headers["field"]+")" if "field" in headers else ""),
+                401: "check key", 402: "check key limits", 403: "check access policy",
+                404: "check model availability and privacy settings",
                 503: "temporarily unavailable"}.get(exc.code, "request failed")
         raise ValueError(f"OpenRouter HTTP {exc.code}: {hint}") from None
     except OSError:
@@ -471,7 +492,8 @@ def generate(base, state, task, args):
                             (root / name).parent.mkdir(parents=True, exist_ok=True)
                             (root / name).write_bytes(saved[name].encode())
                     elif direct:
-                        with routing.attempt(f"Task {task['id']} {route[0]}"):
+                        with routing.attempt(f"Task {task['id']} {route[0]}",
+                                             router.settings.get(previous_model) if adaptive else None):
                             if numbered:
                                 direct_edit(root, paths, prompt, route, numbered=True)
                             else:
@@ -503,7 +525,11 @@ def generate(base, state, task, args):
                         task["_sample"] = (previous_model,kind,monotonic()-start_time)
                     return patch, note[:500]
                 except (ValueError, SyntaxError, subprocess.TimeoutExpired) as error:
-                    if adaptive and str(error) != "No changes returned":
+                    limited = str(error).startswith("OpenRouter HTTP 429")
+                    if adaptive and limited:
+                        with router.lock:
+                            router.cool.add(previous_model)
+                    if adaptive and not limited and str(error) != "No changes returned":
                         router.record(previous_model,kind,monotonic()-start_time,False)
                     if (str(error) == "No changes returned" and attempt == 0 and
                             sum(len(read(root, p)) for p in paths) <= 24000):
@@ -514,6 +540,9 @@ def generate(base, state, task, args):
                     reason = ("worker timeout" if isinstance(error, subprocess.TimeoutExpired)
                               else str(error).splitlines()[0][:200])
                     print(f"Task {task['id']} attempt {attempt+1}: {reason}", flush=True)
+                    if limited and not getattr(args, "flash_retry", False) and (
+                            "daily limit" in reason or "retry in" in reason):
+                        raise
                     if isinstance(error, routing.Deadline) and attempt:
                         raise ValueError("Final attempt reached its worker deadline. Resume to retry.") from error
                     truncations += int("output truncated" in reason)
@@ -551,6 +580,7 @@ def execute(db, args, api):
     if not os.getenv("GEMINI_API_KEY") or not os.getenv("GEMINI_MODEL"):
         raise ValueError("Set Gemini credentials for mandatory review.")
     routes(args)
+    routing.throttle = routing.Throttle()
     if getattr(args, "adaptive", False) and not getattr(args, "fast", False):
         if not direct_mode():
             raise ValueError("--adaptive requires SWARM_DIRECT=1")
@@ -736,7 +766,7 @@ def integrate(db, args, api, state, root, mid, head):
                     result = future.result()
                     if isinstance(result, Exception):
                         reason = str(result)[:500]
-                        if any(k in reason.lower() for k in ("quota", "reached its worker deadline", "truncated twice", "http 401", "http 402", "http 403", "http 429")):
+                        if any(k in reason.lower() for k in ("quota", "http 400", "reached its worker deadline", "truncated twice", "http 401", "http 402", "http 403", "http 429")):
                             raise ValueError(reason)
                         if reason.endswith("No changes returned"):
                             existing = {p: read(root, p).decode() for p in targets(task)}

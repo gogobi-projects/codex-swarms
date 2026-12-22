@@ -495,6 +495,22 @@ class Integration(unittest.TestCase):
                              ["openrouter/"+name for name in models[:2]])
             self.assertEqual(routing.Pool(models,history).pick(".py"),models[1])
 
+    def test_rate_limit_switches_to_opted_in_flash(self):
+        import routing
+        import urllib.error
+        task = dict(id=8,assignment="sample.py | implement",brief="code")
+        self.args.flash_retry = True
+        error = urllib.error.HTTPError("https://invalid.invalid",429,"error",{"Retry-After":"120"},None)
+        with patch.dict(os.environ, SWARM_DIRECT="1", GEMINI_MODEL="gemini-3.5-flash-lite"), \
+                patch.object(routing,"throttle",routing.Throttle()), \
+                patch("routing.fetch",side_effect=error) as send, \
+                patch("swarm.leader",return_value='{"sample.py":"x=1"}') as flash:
+            diff,note = workers.worker(swarm.git("rev-parse","HEAD"),dict(tasks=[],goal="demo"),task,self.args)
+            send.assert_called_once()
+            flash.assert_called_once()
+            self.assertIn("gemini-flash-lite",note)
+            self.assertIn(b"+x=1",diff)
+
     def test_flash_retry_existing_file(self):
         import io
         Path("index.html").write_text("<input>")

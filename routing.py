@@ -8,13 +8,40 @@ import sqlite3
 import subprocess
 import sys
 import threading
-from time import monotonic
+from time import monotonic, time, sleep
+from math import ceil
 import urllib.request
 import urllib.error
 
 FREE = "openrouter/free"
 _local = threading.local()
 SECONDS = 60
+
+
+def error_info(exc):
+    """Only pass timing and fixed categories back. Never echo provider text."""
+    headers = exc.headers or {}
+    info = {}
+    for name in ("Retry-After", "X-RateLimit-Reset"):
+        value = headers.get(name, "")
+        if re.fullmatch(r"[0-9]{1,15}", value):
+            info[name] = value
+    try:
+        err = json.loads(exc.read(16384)).get("error", {})
+        message = str(err.get("message", "")).lower()
+        if exc.code == 429:
+            if "per-day" in message or "daily" in message or "per day" in message:
+                info["scope"] = "daily"
+            elif "upstream" in message or (err.get("metadata") or {}).get("provider_name"):
+                info["scope"] = "upstream"
+        elif exc.code == 400:
+            for key in ("reasoning", "max_tokens", "tools", "context length", "messages"):
+                if key in message:
+                    info["field"] = key
+                    break
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    return info
 
 
 def _child():
@@ -31,7 +58,7 @@ def _child():
                 raise ValueError("Response too large")
             sys.stdout.buffer.write(b"200" + raw)
     except urllib.error.HTTPError as exc:
-        sys.stdout.buffer.write(str(exc.code).encode())
+        sys.stdout.buffer.write(str(exc.code).encode() + json.dumps(error_info(exc)).encode())
     except TimeoutError:
         sys.stdout.buffer.write(b"000")
 
@@ -46,13 +73,14 @@ class Deadline(ValueError):
 
 
 @contextmanager
-def attempt(label):
+def attempt(label, options=None):
+    _local.options = options or {}
     _local.end = monotonic() + SECONDS
     try:
         with progress(label):
             yield
     finally:
-        del _local.end
+        del _local.end, _local.options
 
 
 @contextmanager
@@ -96,11 +124,51 @@ def fetch(request, limit=None):
     if status == b"000":
         raise Deadline("Worker deadline reached")
     if status != b"200":
-        raise urllib.error.HTTPError(request.full_url, int(status), "HTTP failure", {}, None)
+        info = json.loads(proc.stdout[3:] or b"{}")
+        raise urllib.error.HTTPError(request.full_url, int(status), "HTTP failure", info, None)
     return io.BytesIO(proc.stdout[3:])
 
 
-def candidates(data):
+def options():
+    return getattr(_local,"options",{})
+
+
+class Throttle:
+    """Share a provider's retry window across all workers in one run."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.until = 0
+        self.daily = False
+
+    def notice(self, headers):
+        delay = int(headers.get("Retry-After") or 0)
+        reset = int(headers.get("X-RateLimit-Reset") or 0)
+        if reset > 10**12:
+            reset /= 1000
+        delay = max(delay, ceil(reset - time()), 2)
+        with self.lock:
+            self.daily |= headers.get("scope") == "daily"
+            self.until = max(self.until, monotonic()+delay)
+        return delay
+
+    def wait(self):
+        while True:
+            with self.lock:
+                delay = self.until - monotonic()
+                if self.daily:
+                    raise ValueError("OpenRouter HTTP 429: daily limit reported. Wait for reset.")
+            if delay <= 0:
+                return
+            if delay > 10 or delay >= remaining():
+                raise ValueError(f"OpenRouter HTTP 429: retry in {ceil(delay)}s or later.")
+            print(f"OpenRouter cooling down for {ceil(delay)}s", flush=True)
+            sleep(delay)
+
+
+throttle = Throttle()
+
+
+def candidates(data, settings=None):
     models = []
     for item in data:
         name = item.get("id", "")
@@ -113,6 +181,15 @@ def candidates(data):
                 or any(price.get(k) not in ("0", "0.0", 0) for k in ("prompt","completion"))):
             continue
         params = item.get("supported_parameters") or []
+        # Tool-only routers can advertise text output without accepting plain chat.
+        if re.search(r"tool[-_]?call|function[-_]?call|embedder|reranker|moderation", name, re.I):
+            continue
+        limit = (item.get("top_provider") or {}).get("max_completion_tokens")
+        if type(limit) is int and 0 < limit < 2048:
+            continue
+        if settings is not None:
+            settings[name] = dict(reasoning="reasoning" in params,
+                                  cap=limit if type(limit) is int and limit > 0 else 6144)
         # Favor models without an explicit reasoning mode on the first run.
         models.append((int("reasoning" in params), int("code" not in name.lower()),
                        int("response_format" not in params), name))
@@ -120,7 +197,8 @@ def candidates(data):
 
 
 class Pool:
-    def __init__(self, models, path):
+    def __init__(self, models, path, settings=None):
+        self.settings = settings or {}
         self.models = models
         self.path = path
         self.stats = {}
@@ -170,11 +248,12 @@ class Pool:
 
 
 def discover():
+    settings = {}
     try:
         req = urllib.request.Request("https://openrouter.ai/api/v1/models")
         with fetch(req, limit=5) as response:
-            models = candidates(json.load(response)["data"])
+            models = candidates(json.load(response)["data"], settings)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         models = [FREE]
     print(f"Free routing: {len(models)-1} named models plus {FREE}", flush=True)
-    return Pool(models, Path.home()/".codex-swarms"/"routing.sqlite")
+    return Pool(models, Path.home()/".codex-swarms"/"routing.sqlite", settings)

@@ -1,4 +1,4 @@
-# Codex Swarms v0.8.0
+# Codex Swarms v0.8.1
 
 Start with a clean Git project and a goal. Codex specifies the architecture, team responsibilities, file owners, shared interfaces, decisions and acceptance checks. For web interfaces it also defines the visual direction, colors, typography, layout and responsive behavior. Gemini divides each team's work into up to three assignments. The scheduler checks file coverage and ownership before dispatch, then checks and commits worker changes on a local swarm branch. No automatic push or merge.
 
@@ -8,7 +8,11 @@ Independent workers can start Gemini review as soon as each patch is ready, up t
 
 ## Adaptive free workers
 
-The benchmark now enables adaptive routing by default. For other projects pass `--adaptive` to run or resume. This enables direct mode for that invocation. Repeat the flag on resume. The controller queries the public OpenRouter model catalog once per invocation, without sending project content or credentials. It selects text models with a `:free` ID, zero listed prompt and completion prices and at least 32K context. The fallback is `openrouter/free`. No paid OpenRouter route is selected.
+The benchmark now enables adaptive routing by default. For other projects pass `--adaptive` to run or resume. This enables direct mode for that invocation. Repeat the flag on resume. The controller queries the public OpenRouter model catalog once per invocation, without sending project content or credentials. It selects text models with a `:free` ID, zero listed prompt and completion prices and at least 32K context. Named routes exclude tool-call specialists and models advertising fewer than 2048 completion tokens. The fallback is `openrouter/free`. No paid OpenRouter route is selected.
+
+Adaptive requests respect advertised completion limits and only send reasoning settings to named models that advertise support. HTTP 400 and 429 rejections count as calls and release unused output reservations. Workers share a cooldown within each invocation. A reported daily limit or wait over ten seconds pauses OpenRouter requests. Short waits use the reported delay with a two-second minimum. Only timing and fixed error categories are retained from provider error responses.
+
+To continue a paused benchmark, enter its generated folder and run `python "$HOME\Documents\codex-swarms\swarm.py" resume 1 --jobs 1 --rounds 2 --adaptive --flash-retry` with the Gemini model environment variable set to a supported Flash-Lite model. Omit `--flash-retry` to keep all implementation on free routes.
 
 The scheduler favors low latency and Gemini-approved work by file extension. A failed model is deprioritized for the run. A second attempt chooses a different free route when available. The fallback router can select the same underlying model. Pass `--flash-retry` to allow Flash-Lite for second attempts instead, or `--fast` to use Flash-Lite for all edits. Both consume Gemini quota. The controller still uses Gemini for planning and review.
 

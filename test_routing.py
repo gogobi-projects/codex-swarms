@@ -93,3 +93,58 @@ class RoutingTests(unittest.TestCase):
             with routing.progress("Task 8",interval=0.01):
                 time.sleep(0.06)
             self.assertIn("Task 8 still working",log.call_args.args[0])
+
+    def test_specialists_and_output_limits(self):
+        base = dict(context_length=65536, pricing=dict(prompt="0",completion="0"),
+                    architecture=dict(input_modalities=["text"],output_modalities=["text"]))
+        data = [dict(base,id=name) for name in
+                ("scaledown/toolcall-fast:free","scaledown/toolcall:free","other/function-call:free")]
+        data += [dict(base,id="vendor/small:free",top_provider=dict(max_completion_tokens=512)),
+                 dict(base,id="vendor/code:free",top_provider=dict(max_completion_tokens=3072))]
+        opts = {}
+        self.assertEqual(routing.candidates(data,opts), ["vendor/code:free", routing.FREE])
+        self.assertEqual(opts["vendor/code:free"],dict(cap=3072,reasoning=False))
+
+    def test_400_and_429_keep_call_limit_and_release_reservation(self):
+        import os
+        errors = [urllib.error.HTTPError("https://invalid.invalid",code,"error",{},None)
+                  for code in (400,429)]
+        budget = metrics.Budget(48000,30,2)
+        with patch.object(metrics,"budget",budget), patch.object(routing,"throttle",routing.Throttle()), \
+                patch.dict(os.environ, OPENROUTER_API_KEY="fake"), \
+                patch("routing.fetch",side_effect=errors) as send, \
+                routing.attempt("fixture",dict(reasoning=False,cap=3072)):
+            for code in (400,429):
+                with self.assertRaisesRegex(ValueError,f"HTTP {code}"):
+                    workers.request_file("app.js",{"app.js":""},"edit",
+                                         ("openrouter/vendor/code:free","OPENROUTER_API_KEY"))
+            self.assertEqual(budget.calls,0)
+            self.assertEqual(budget.remaining,48000)
+            body = json.loads(send.call_args.args[0].data)
+            self.assertNotIn("reasoning",body)
+            self.assertEqual(body["max_tokens"],3072)
+
+    def test_429_diagnostics_and_reset(self):
+        import io
+        err = urllib.error.HTTPError("https://invalid.invalid",429,"failure",
+            {"Retry-After":"12","X-RateLimit-Reset":"1800000060000","other":"private"},
+            io.BytesIO(b'{"error":{"message":"private rate limited upstream"}}'))
+        with err:
+            info = routing.error_info(err)
+        self.assertNotIn("private",str(info))
+        self.assertEqual(info["scope"],"upstream")
+        gate = routing.Throttle()
+        with patch("routing.time",return_value=1800000000):
+            self.assertEqual(gate.notice(info),60)
+        with self.assertRaisesRegex(ValueError,"retry in"):
+            gate.wait()
+
+    def test_daily_limit_stops_and_short_cooldown_waits(self):
+        gate = routing.Throttle()
+        with patch("routing.monotonic",side_effect=[100,100,104]), patch("routing.sleep") as sleep:
+            gate.notice({"Retry-After":"4"})
+            gate.wait()
+            sleep.assert_called_once_with(4)
+        gate.notice({"scope":"daily"})
+        with self.assertRaisesRegex(ValueError,"daily limit"):
+            gate.wait()
