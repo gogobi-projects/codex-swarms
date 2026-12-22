@@ -54,6 +54,9 @@ def inspect_patch(api, state, task, patch, note):
             if source and len(source) <= 12000:
                 css[path] = source
     return review_decision(api,
+        "When after_files is present, use the proposed file including unchanged code. "
+        "Trace callers and callbacks. Credit requirements already met outside the diff. "
+        "Flag a missing behavior only with a concrete failing path or explain the evidence gap. "
         "For CSS, apply the diff mentally to the supplied pre-edit rules. Count unchanged "
         "shared selectors toward requirements. Do not demand duplicate declarations. "
         "Judge only the requested changes in editable files. Reject defects introduced by this "
@@ -61,7 +64,9 @@ def inspect_patch(api, state, task, patch, note):
         "JS behavior and HTML structure belong to their respective owners unless inline. "
         "The integrated review handles cross-file behavior and appearance. "
         + FORMAT + json.dumps(dict(editable=paths, assignment=task["assignment"],
-                                  checks=note, diff=text, before_css=css)))
+                                  checks=note, diff=text, before_css=css,
+                                  after_files={p: v for p, v in task.get("_review_files", {}).items()
+                                               if p in paths})))
 
 
 # Check before any Playwright action can auto-scroll a hidden overflow container.

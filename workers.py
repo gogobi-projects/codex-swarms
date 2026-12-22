@@ -374,6 +374,16 @@ def generate(base, state, task, args):
                     if not patch:
                         raise ValueError("No diff")
                     note = f"{'direct_edit' if direct else 'Aider'} {route[0]} attempt {attempt+1}, {args.test} checks: " + ", ".join(paths)
+                    # Only retain assigned source in the in-memory job. The worktree
+                    # is removed before review and the main checkout still has old code.
+                    if "_review_files" in task:
+                        budget = 16000
+                        for name in paths:
+                            if name.endswith((".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".py")):
+                                candidate = read(root, name).decode()
+                                if len(candidate) <= budget:
+                                    task["_review_files"][name] = candidate
+                                    budget -= len(candidate)
                     return patch, note[:500]
                 except (ValueError, SyntaxError, subprocess.TimeoutExpired) as error:
                     if (str(error) == "No changes returned" and attempt == 0 and
@@ -507,6 +517,7 @@ def execute(db, args, api):
 def reviewed_worker(base, state, job, args, api):
     # Worker failures can be recovered. Review errors must instead pause integration.
     import quality
+    job["_review_files"] = {}
     try:
         patch, note = worker(base, state, job, args)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
@@ -534,8 +545,8 @@ def integrate(db, args, api, state, root, mid, head):
                 job = dict(task, reassign=len(previous) >= 4)
                 if previous:
                     job["brief"] += "\nPrevious blockers (historical context only): " + previous[-1][:400]
-                futures.append(executor.submit(reviewed_worker, head, state, job, args, api))
-            for task, future in zip(tasks, futures):
+                futures.append((job, executor.submit(reviewed_worker, head, state, job, args, api)))
+            for task, (job, future) in zip(tasks, futures):
                 current = db.execute("SELECT assignment FROM tasks WHERE id=?", (task["id"],)).fetchone()
                 if current[0] != task["assignment"]:
                     print(f"Redispatching task {task['id']} with updated scope.", flush=True)
@@ -570,7 +581,8 @@ def integrate(db, args, api, state, root, mid, head):
                     else:
                         patch, note, (ok, reason) = result
                     if not ok:
-                        action, rows = recovery.handle(db, api, state, task, reason, patch, note)
+                        review_task = dict(task, _review_files=job.get("_review_files", {}))
+                        action, rows = recovery.handle(db, api, state, review_task, reason, patch, note)
                         if action == "pause":
                             paused.add(task["id"])
                         if action != "partial":

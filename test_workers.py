@@ -89,6 +89,28 @@ class Integration(unittest.TestCase):
         self.assertEqual(evidence[1]["contributions"][-1]["commit"], swarm.git("rev-parse","HEAD")[:12])
         self.assertTrue(state["verdict"].startswith("APPROVED "))
 
+    def test_review_sees_candidate_and_unchanged_helper(self):
+        original = "def reset():\n    return True\n" + "# gap\n"*12 + "def submit(): return None\n"
+        Path("a.py").write_text(original)
+        Path("unassigned.py").write_text("private_marker=1")
+        swarm.git("add", ".")
+        swarm.git("commit", "-m", "base")
+        job = dict(id=27, assignment="a.py | call reset", brief="edit")
+        def edit(root, *args):
+            (root/"a.py").write_text(original.replace("return None","return reset()"))
+        def verify(api, state, task, diff, note):
+            self.assertNotIn(b"return True", diff)
+            self.assertEqual(set(task["_review_files"]), {"a.py"})
+            candidate = task["_review_files"]["a.py"]
+            self.assertIn("def reset():\n    return True", candidate)
+            self.assertIn("return reset()", candidate)
+            self.assertEqual(Path("a.py").read_text(), original)
+            return True, "ok"
+        with patch("workers.edit", side_effect=edit), patch("quality.inspect_patch", side_effect=verify):
+            _, _, decision = workers.reviewed_worker("HEAD", dict(goal="demo",tasks=[]),
+                                                      job, self.args, swarm)
+            self.assertTrue(decision[0])
+
     def test_parallel_reviews(self):
         import threading
         rendezvous = threading.Barrier(2, timeout=4)
