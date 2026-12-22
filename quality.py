@@ -29,10 +29,17 @@ def inspect_patch(api, state, task, patch, note):
     text = patch.decode(errors="replace")
     if len(text) > 24000:
         text = text[:12000] + "\n[diff excerpt]\n" + text[-12000:]
-    return decision(api.leader("Review this task for its team. Judge only its assigned scope. "
-                               + RUBRIC + FORMAT + json.dumps(dict(goal=state["goal"],
-                               brief=task["brief"], assignment=task["assignment"],
-                               checks=note, diff=text))))
+    paths = workers.targets(task)
+    if all(name.endswith(".html") for name in paths) and any(
+            line.startswith("+") and re.search(r">\s*\\n\s*<", line) for line in text.splitlines()):
+        return False, "Use actual line breaks between HTML elements instead of literal backslash-n."
+    return decision(api.leader(
+        "Judge only the requested changes in editable files. Reject defects introduced by this "
+        "patch and missing assigned work. Do not require edits to other files. CSS layout, "
+        "JS behavior and HTML structure belong to their respective owners unless inline. "
+        "The integrated review handles cross-file behavior and appearance. "
+        + FORMAT + json.dumps(dict(editable=paths, assignment=task["assignment"],
+                                  checks=note, diff=text))))
 
 
 def tracker(page):
@@ -133,12 +140,49 @@ def revisions(api, state, feedback):
         for name in workers.targets(task):
             owners.setdefault(name, task)
     prompt = ('Turn the rejection into 1-3 specific corrective assignments. Use only listed paths. '
-              'Keep tasks small. Return JSON {"tasks":["file1,file2 | instructions"]}. '
+              'Exactly one file per task. Cover all affected files. Never copy the entire verdict. '
+              'Assign field names, persistent labels and value spans to HTML, FormData, value '
+              'updates and dynamic row ordering to JS, responsive layout and spacing to CSS '
+              'when applicable. Specify shared IDs and contracts. No unrelated changes. '
+              'Return JSON {"tasks":["file1 | local instructions"]}. '
               + json.dumps(dict(goal=state["goal"], files=list(owners), feedback=feedback)))
     result = []
     for assignment in api.parse(api.leader(prompt), "tasks", 3):
         names = workers.targets({"assignment": assignment})
         if not set(names) <= owners.keys():
             raise ValueError("Revision exceeds the original file scope")
-        result.append((state["id"], owners[names[0]]["team"], feedback, assignment))
+        if len(names) != 1 or any(workers.targets({"assignment": r[3]}) == names for r in result):
+            raise ValueError("Expected one unique file per revision assignment")
+        scope = f"Revision for {names[0]} only. Other files are read-only context."
+        result.append((state["id"], owners[names[0]]["team"], scope, assignment))
     return result
+
+
+def migrate_pending(api, db, state, head):
+    """Recognize legacy revisions by the full verdict copied into every pending brief."""
+    prefix = f"REJECTED {head} "
+    verdict = state.get("verdict") or ""
+    pending = [t for t in state["tasks"] if t["report"] is None]
+    if not pending or not verdict.startswith(prefix):
+        return state
+    feedback = verdict[len(prefix):]
+    if any(t["brief"] != feedback for t in pending):
+        return state
+    print("Splitting legacy review feedback into file-specific tasks", flush=True)
+    completed = [t for t in state["tasks"] if t["report"] is not None]
+    rows = revisions(api, dict(state, tasks=completed), feedback)
+    mid = state["id"]
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if api.memory(db, mid) != state:
+            raise ValueError("Mission changed while planning revisions")
+        db.execute("CREATE TABLE IF NOT EXISTS legacy_revisions(mission INTEGER, snapshot TEXT)")
+        db.execute("INSERT INTO legacy_revisions VALUES(?,?)", (mid, json.dumps(pending)))
+        for task, (_, team, brief, assignment) in zip(pending, rows):
+            db.execute("UPDATE tasks SET team=?,brief=?,assignment=? WHERE id=? AND report IS NULL",
+                       (team, brief, assignment, task["id"]))
+        for task in pending[len(rows):]:
+            db.execute("DELETE FROM tasks WHERE id=? AND mission=? AND report IS NULL", (task["id"], mid))
+        db.executemany("INSERT INTO tasks(mission,team,brief,assignment) VALUES(?,?,?,?)",
+                       rows[len(pending):])
+    return api.memory(db, mid)

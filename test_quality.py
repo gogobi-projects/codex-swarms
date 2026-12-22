@@ -58,3 +58,33 @@ class Gates(unittest.TestCase):
                 self.assertTrue(all(p.stat().st_size for p in images))
             finally:
                 os.chdir(cwd)
+
+    def test_legacy_rescope(self):
+        import sqlite3
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        swarm.initialize(db)
+        with db:
+            db.execute("INSERT INTO missions VALUES(1,'website','base','REJECTED abc global defects')")
+            for name in ("index.html", "app.js", "styles.css"):
+                db.execute("INSERT INTO tasks VALUES(NULL,1,1,'first',?,'done')", (name+" | build",))
+            db.execute("INSERT INTO tasks VALUES(5,1,1,'global defects','index.html | everything',NULL)")
+        state = swarm.memory(db, 1)
+        reply = '{"tasks":["index.html | labels","app.js | row order","styles.css | spacing"]}'
+        with patch("swarm.leader", return_value=reply) as lead:
+            new = quality.migrate_pending(swarm, db, state, "abc")
+            self.assertEqual(new["tasks"][:3], state["tasks"][:3])
+            self.assertEqual(new["tasks"][3]["id"], 5)
+            self.assertEqual(len(new["tasks"]), 6)
+            self.assertNotIn("global defects", new["tasks"][3]["brief"])
+            quality.migrate_pending(swarm, db, new, "abc")
+            lead.assert_called_once()
+
+    def test_local_review(self):
+        task = dict(id=5, assignment="index.html | labels", brief="global layout")
+        api = Mock()
+        api.leader.return_value = '{"approved":true,"feedback":"labels present"}'
+        self.assertTrue(quality.inspect_patch(api, {}, task, b"+<label>Name</label>", "ok")[0])
+        self.assertNotIn("global layout", api.leader.call_args.args[0])
+        self.assertFalse(quality.inspect_patch(api, {}, task, br"+</label>\n<input>", "ok")[0])

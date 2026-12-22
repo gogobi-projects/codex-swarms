@@ -239,8 +239,8 @@ def worker(base, state, task, args):
             for name in targets(previous):
                 if name not in paths and name.endswith((".html", ".css", ".js")):
                     related[name] = read(Path.cwd(), name).decode()[:3000]
-    prompt = json.dumps(dict(related_read_only=dict(list(related.items())[:3]), goal=state["goal"], team=task["brief"], task=task["assignment"],
-                             previous=history)) + "\nEdit only supplied files. Never run commands."
+    prompt = json.dumps(dict(related_read_only=dict(list(related.items())[:3]), goal_context_only=state["goal"], team=task["brief"], task=task["assignment"],
+                             previous=history)) + "\nImplement only the task for the editable files. Use related files solely for matching IDs and interfaces. Never run commands."
     pool = routes(args)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve() / "job"
@@ -329,6 +329,7 @@ def execute(db, args, api):
     elif tuple(row) != (api.git("branch", "--show-current"), head):
         raise ValueError(f"Resume from {row[0]} at {row[1]}")
     root = Path.cwd()
+    state = quality.migrate_pending(api, db, state, head)
     with db:
         db.execute("UPDATE missions SET verdict=NULL WHERE id=?", (mid,))
     remaining = getattr(args, "rounds", 1)
