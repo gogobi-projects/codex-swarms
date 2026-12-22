@@ -136,6 +136,64 @@ class Gates(unittest.TestCase):
         self.assertEqual(good, [])
         self.assertIn("misaligned header and values in column 4", bad)
 
+    def test_storage_assignment(self):
+        state = dict(id=1, goal="expense tracker website", tasks=[
+            dict(team=1, assignment="styles.css | style"),
+            dict(team=2, assignment="app.js | implement")])
+        api = Mock()
+        rows = quality.revisions(api, state, "Storage failure handling needs correction in app.js. "
+                                 "Show a persistent unavailable state with a retry action. Clear isCorrupted.")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][1], 2)
+        self.assertTrue(rows[0][3].startswith("app.js | " + quality.STORAGE_TASK))
+        api.leader.assert_not_called()
+        with patch("quality.browser_check", return_value=([], ["storage failure"])) as check, patch(
+                "quality.Path.is_file", return_value=True):
+            state["tasks"].append(dict(assignment=rows[0][3]))
+            self.assertFalse(quality.final(api, state, "syntax")[0])
+            self.assertEqual(check.call_args.args[1:], (True, True))
+            api.commander.assert_not_called()
+
+    def test_storage_injection(self):
+        import subprocess
+        script = """
+        const ledger = {items:'existing'};
+        const window = {localStorage:ledger};
+        """ + quality.DENY_STORAGE + """
+        try { window.localStorage; throw Error('read allowed') }
+        catch(e) { if(e.name !== 'SecurityError') throw e }
+        if(window.__swarmRestore()!==1 || window.localStorage!==ledger) throw Error('lost data')
+        """
+        subprocess.run(["node", "-e", script], check=True)
+
+    def test_recovery_sequence(self):
+        context, page = Mock(), Mock()
+        blocked = context.new_page.return_value
+        body = blocked.locator.return_value.inner_text
+        for msg in ["Storage unavailable $0.00", "Storage unavailable No transactions yet", ""]:
+            body.return_value = msg
+            with self.assertRaises(ValueError):
+                quality.storage_recovery(context, page)
+        body.return_value = "Storage unavailable. Retry"
+        blocked.evaluate.return_value = 1
+        with patch("quality.check_history") as verify, patch("quality.add_transaction") as add:
+            quality.storage_recovery(context, page)
+            self.assertEqual(verify.call_args_list[0].args, (blocked,))
+            verify.assert_called_with(page, recovered=True)
+            blocked.get_by_role.return_value.first.click.assert_called_once()
+            add.assert_called_once_with(blocked, "income", "RecoveryQA", "10")
+            page.reload.assert_called_once()
+
+    def test_recovery_balance(self):
+        page = Mock()
+        page.locator.return_value.count.return_value = 0
+        page.locator.return_value.inner_text.return_value = "$75.00"
+        with self.assertRaisesRegex(ValueError, "85"):
+            quality.check_history(page, recovered=True)
+        page.locator.return_value.inner_text.return_value = "$85.00"
+        quality.check_history(page, recovered=True)
+        page.get_by_text.assert_any_call("RecoveryQA", exact=True)
+
     def test_scope(self):
         with patch("swarm.leader", return_value='{"tasks":["unrelated.js | edit"]}'), \
                 self.assertRaisesRegex(ValueError, "scope"):
@@ -154,7 +212,17 @@ class Gates(unittest.TestCase):
                 <option>Expense</option></select><button>Add</button></form><section></section>
                 <script>
                 const form=document.querySelector("form"), out=document.querySelector("section");
-                let items=JSON.parse(localStorage.items||"[]");
+                let items;
+                function load(){
+                  try { items=JSON.parse(localStorage.items||"[]"); }
+                  catch(e){
+                    form.hidden=true;
+                    out.innerHTML='Storage unavailable <button>Retry</button>';
+                    out.querySelector('button').onclick=load;
+                    return;
+                  }
+                  form.hidden=false;render();
+                }
                 function render(){
                   out.replaceChildren();
                   for (const item of items){
@@ -164,10 +232,10 @@ class Gates(unittest.TestCase):
                 }
                 form.onsubmit=e=>{e.preventDefault();
                   items.push({name:form[0].value,value:+form[1].value*(form[2].selectedIndex?-1:1)});
-                  localStorage.items=JSON.stringify(items);render()};render()
+                  localStorage.items=JSON.stringify(items);render()};load()
                 </script>""")
                 swarm.git("add", "index.html")
-                images, errors = quality.browser_check(Path(tmp), True)
+                images, errors = quality.browser_check(Path(tmp), True, recovery=True)
                 self.assertEqual(errors, [])
                 self.assertEqual(len(images), 2)
                 self.assertTrue(all(p.stat().st_size for p in images))

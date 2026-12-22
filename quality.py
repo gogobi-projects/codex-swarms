@@ -148,26 +148,33 @@ def inspect_layout(page, width):
     return errors
 
 
+def add_transaction(page, kind, name, amount):
+    form = page.locator("form").first
+    form.locator('input[type=text],input:not([type])').first.fill(name)
+    form.locator('input[type=number]').first.fill(amount)
+    select = form.locator("select").first
+    value = select.locator("option").filter(has_text=re.compile(kind, re.I)).first
+    select.select_option(value=value.get_attribute("value") or value.inner_text())
+    if form.locator('input[type=date]').count():
+        form.locator('input[type=date]').first.fill("2026-01-10")
+    form.locator('button:not([type]),button[type=submit],input[type=submit]').first.click()
+    page.get_by_text(name, exact=True).first.wait_for()
+
+
 def tracker(page):
     # Exercise an empty browser profile using dummy transactions only.
     for kind, name, amount in [("income", "SalaryQA", "100"), ("expense", "FoodQA", "25")]:
-        form = page.locator("form").first
-        form.locator('input[type=text],input:not([type])').first.fill(name)
-        form.locator('input[type=number]').first.fill(amount)
-        select = form.locator("select").first
-        value = select.locator("option").filter(has_text=re.compile(kind, re.I)).first
-        select.select_option(value=value.get_attribute("value") or value.inner_text())
-        if form.locator('input[type=date]').count():
-            form.locator('input[type=date]').first.fill("2026-01-10")
-        form.locator('button:not([type]),button[type=submit],input[type=submit]').first.click()
-        page.get_by_text(name, exact=True).first.wait_for()
+        add_transaction(page, kind, name, amount)
     check_history(page)
     page.reload()
     check_history(page)
 
 
-def check_history(page):
-    for name, kind, amount in (("SalaryQA", "income", "100"), ("FoodQA", "expense", "25")):
+def check_history(page, recovered=False):
+    expected = [("SalaryQA", "income", "100"), ("FoodQA", "expense", "25")]
+    if recovered:
+        expected.append(("RecoveryQA", "income", "10"))
+    for name, kind, amount in expected:
         page.get_by_text(name, exact=True).first.wait_for()
         rows = page.locator("tr").filter(has=page.get_by_text(name, exact=True))
         if page.locator("table").count():
@@ -175,8 +182,9 @@ def check_history(page):
                 raise ValueError(f"Expected one visible history row for {name}")
             cells = rows.first.locator("td").all_inner_texts()
             validate_row(cells, name, kind, amount)
-    if not re.search(r'(?<![\d.])75(?:\.00)?(?![\d.])', page.locator("body").inner_text()):
-        raise ValueError("Expected visible net balance of 75")
+    balance = "85" if recovered else "75"
+    if not re.search(r'(?<![\d.])' + balance + r'(?:\.00)?(?![\d.])', page.locator("body").inner_text()):
+        raise ValueError("Expected visible net balance of " + balance)
 
 
 def validate_row(cells, name, kind, amount):
@@ -186,7 +194,61 @@ def validate_row(cells, name, kind, amount):
         raise ValueError(f"Expected Date, Description ({name}), Type ({kind}), Amount ({amount}) in order")
 
 
-def browser_check(folder, expense):
+STORAGE_TASK = "Recover from unavailable storage"
+STORAGE_FIX = (
+    STORAGE_TASK + " in app.js. Catch access to localStorage itself as well as getItem. "
+    "During a failed read, show persistent inline 'Storage unavailable' and a Retry button "
+    "outside the disabled form. Hide misleading zero totals and empty-history placeholders. "
+    "Disable Add and guard all writes. Retry must re-read on this page without resetting "
+    "or reloading. Only after valid data loads, clear isCorrupted and transient error flags, "
+    "restore the existing history, totals and controls, and allow saving. Keep malformed "
+    "data protected. Avoid duplicate listeners. Preserve unrelated layout and behavior.")
+
+# A separate document shares only the synthetic origin's disposable test data.
+# Restore the native property on this document before clicking Retry.
+DENY_STORAGE = """(() => {
+    const original = Object.getOwnPropertyDescriptor(window, 'localStorage');
+    let attempts = 0;
+    Object.defineProperty(window, 'localStorage', {configurable:true, get() {
+        attempts++;
+        throw new DOMException("Storage blocked by QA", "SecurityError");
+    }});
+    window.__swarmRestore = () => {
+        Object.defineProperty(window, 'localStorage', original);
+        return attempts;
+    };
+})();"""
+
+
+def storage_recovery(context, page):
+    blocked = context.new_page()
+    blocked.set_default_timeout(4000)
+    faults = []
+    blocked.on("pageerror", lambda exc: faults.append(str(exc)[:120]))
+    try:
+        blocked.add_init_script(script=DENY_STORAGE)
+        blocked.goto("https://swarm.invalid/index.html")
+        message = blocked.locator("body").inner_text()
+        if not re.search(r"storage.{0,35}(unavailable|blocked|inaccessible)|cannot (read|access)", message, re.I):
+            raise ValueError("Show a persistent storage unavailable message when reads fail")
+        if re.search(r"no transactions yet|\$\s*0(?:\.00)?(?![\d.])", message, re.I):
+            raise ValueError("Hide zero totals and empty history during a failed storage read")
+        retry = blocked.get_by_role("button", name=re.compile("retry|try again", re.I)).first
+        retry.wait_for()
+        if not blocked.evaluate("window.__swarmRestore()"):
+            raise ValueError("Storage read failure was not exercised")
+        retry.click()
+        check_history(blocked)
+        add_transaction(blocked, "income", "RecoveryQA", "10")
+        if faults:
+            raise ValueError("Uncaught error during recovery: " + faults[0])
+    finally:
+        blocked.close()
+    page.reload()
+    check_history(page, recovered=True)
+
+
+def browser_check(folder, expense, recovery=False):
     try:
         from playwright.sync_api import sync_playwright, Error
     except ImportError:
@@ -242,6 +304,12 @@ def browser_check(folder, expense):
                         errors.extend(inspect_layout(page, phone_width))
                         if page.evaluate("document.documentElement.scrollWidth > innerWidth + 1"):
                             errors.append(f"Horizontal overflow at {phone_width}px")
+                if recovery and width == 1440 and not errors:
+                    print("Checking blocked storage, Retry and preservation of existing rows", flush=True)
+                    try:
+                        storage_recovery(context, page)
+                    except (Error, ValueError) as exc:
+                        errors.append("Storage recovery in app.js failed: " + str(exc)[:300])
                 context.close()
             browser.close()
     except Error as exc:
@@ -253,9 +321,10 @@ def final(api, state, suite):
     with tempfile.TemporaryDirectory() as tmp:
         images, errors = [], []
         expense = "expense tracker" in state["goal"].lower()
+        recovery = expense and any(STORAGE_TASK in t["assignment"] for t in state["tasks"])
         if Path("index.html").is_file():
             print("Checking desktop and phone layouts", flush=True)
-            images, errors = browser_check(Path(tmp), expense)
+            images, errors = browser_check(Path(tmp), expense, recovery)
         elif expense and "website" in state["goal"].lower():
             errors.append("Missing index.html")
         if errors:
@@ -268,9 +337,14 @@ def final(api, state, suite):
                                        "and FoodQA expense 25 were submitted. Both names and 75 visible "
                                        "before and after reload. Screenshots taken after reload."
                                        if images and expense else None),
+                        storage_recovery=("Blocked localStorage on desktop. Restored access and clicked "
+                                          "Retry. After adding $10 income and reloading, all three entries "
+                                          "and 85 were visible." if recovery and images else None),
                         reports=[t["report"][:180] for t in state["tasks"][-10:]])
         prompt = ("Inspect git diff from base to HEAD selectively. Review attached screenshots "
-                  "when present. Reject visible design defects or broken behavior. Syntax checks "
+                  "when present. Report all material blockers together. Distinguish optional "
+                  "enhancements from defects. Reject for unmet requirements, regressions, data "
+                  "loss risks or concrete usability failures. Syntax checks "
                   "alone do not prove functionality. Do not edit or run project code. " +
                   RUBRIC + FORMAT + json.dumps(evidence))
         ok, feedback = decision(api.commander(prompt, images))
@@ -292,6 +366,14 @@ def revisions(api, state, feedback):
     for task in state["tasks"]:
         for name in workers.targets(task):
             owners.setdefault(name, task)
+    if ("app.js" in owners and "expense tracker" in state["goal"].lower()
+            and ("storage recovery in app.js failed" in feedback.lower() or
+                 ("app.js" in feedback and "storage" in feedback.lower() and
+                  "retry" in feedback.lower() and "isCorrupted" in feedback))
+            and not re.search(r"\.css|\.html|clipping|overflow|misaligned", feedback, re.I)):
+        print("Routing storage recovery to app.js", flush=True)
+        return [(state["id"], owners["app.js"]["team"], "Only fix storage handling. " + feedback[:1200],
+                 "app.js | " + STORAGE_FIX)]
     styles = [name for name in owners if name.endswith(".css")]
     if len(styles) == 1 and layout_only(feedback):
         name = styles[0]

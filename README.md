@@ -1,8 +1,12 @@
-# Codex Swarms v0.4.3
+# Codex Swarms v0.4.4
 
 Give a clean Git project a goal. Codex proposes up to three teams. One Gemini request per team creates up to three tasks each. Aider edits files using cloud models. The scheduler checks the results, commits them to a local swarm branch and records progress in SQLite. No automatic push or merge.
 
 Independent workers can start Gemini review as soon as each patch is ready, up to --jobs concurrent calls. Commits remain serialized. A reassigned task discards its stale result. Use --jobs 1 to reduce request bursts. CSS reviews include the pre-edit stylesheet for assigned files up to 12,000 characters so the reviewer can see shared selectors.
+
+## Storage recovery
+
+For expense tracker missions with an explicit app.js storage recovery assignment, the desktop browser check opens another page on the same disposable test origin. It denies localStorage access during startup, expects an inline unavailable message and Retry button instead of an empty ledger, restores access, and clicks Retry. It adds $10 to the recovered $75 ledger and checks for all three entries and $85 after reload. The normal screenshots still show $75. This check assumes English status text and a standard button. It does not simulate a full disk or every storage failure.
 
 ## Layout corrections
 
