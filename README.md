@@ -1,8 +1,38 @@
-# Codex Swarms v0.5.0
+# Codex Swarms v0.6.0
 
 Give a clean Git project a goal. Codex proposes up to three teams. One Gemini request per team creates up to three tasks each. Aider edits files using cloud models. The scheduler checks the results, commits them to a local swarm branch and records progress in SQLite. No automatic push or merge.
 
 Independent workers can start Gemini review as soon as each patch is ready, up to --jobs concurrent calls. Commits remain serialized. A reassigned task discards its stale result. Use --jobs 1 to reduce request bursts. CSS reviews include the pre-edit stylesheet for assigned files up to 12,000 characters so the reviewer can see shared selectors.
+
+## Match Point benchmark
+
+Run `python "$HOME\Documents\codex-swarms\benchmark.py"` in PowerShell to create a fresh local Git repository under Documents. The launcher checks for Git, Node, Codex, Playwright with Chromium, GEMINI_API_KEY and OPENROUTER_API_KEY. Sign in to Codex first. GEMINI_MODEL defaults to gemini-3.5-flash-lite in the launcher. Review provider access and billing before running. No push or merge is performed.
+
+Codex plans two teams. Gemini assigns and reviews the work. Direct OpenRouter free workers build the scoreboard. The optional --fast flag uses Flash-Lite for edits and skips OpenRouter. The benchmark uses two simultaneous jobs, two correction rounds, up to 24 model calls, 48,000 direct API output tokens and a 300-second dispatch deadline. Each invocation starts a new project. To continue a paused project, enter the printed directory and use the normal resume command with the same worker settings.
+
+The benchmark checks a new profile at 390px and 1440px. Each profile runs 25 actions and assertions including increment, decrement, zero floor, reload and reset. Browser failures return for correction before Codex review. Approval requires all checks, evidence of commits from both teams, and a positive Codex verdict. A failed live run counts as a failed benchmark. Simulated tests do not establish live model performance.
+
+## Freeze acceptance criteria before work
+
+For any new run, Codex's original team briefs are saved separately from mutable assignments. Pass --acceptance PATH to run for additional requirements. The file is read from the calling directory before Git root resolution. Its contents are saved in SQLite and reused on resume. Inspect them with status. Existing missions use their existing goals and have no retroactive contract.
+
+Example for a static site with a root index.html
+
+```json
+{
+  "criteria": ["Increment by one and preserve the value on reload."],
+  "teams": 2,
+  "steps": [["text", "#count", "0"], ["click", "#plus"], ["reload"], ["text", "#count", "1"]]
+}
+```
+
+Teams and steps are optional. A team count requires disjoint initial file ownership and matching contributions. Steps accept click, fill, text and reload. Use simple #id selectors, strings for inputs and exact visible text. Explicit steps replace the built-in expense tracker probe. No executable code is accepted in the file. Requirements and test values are sent to providers. Do not include private data. Use ordinary --test node or --test python for Docker tests.
+
+## Run limits
+
+Run and resume each start a fresh budget. Default limits are --max-calls 30, --max-output-tokens 48000 and --max-seconds 300. A Gemini or OpenRouter request, including each retry, counts as one call. Codex and Aider each count once per CLI invocation regardless of their internal requests. The output budget limits direct API generation only. It excludes input tokens and CLI token usage. Concurrent calls reserve their maximum output before sending. Known unused tokens return to the pool. Missing usage and transport errors can consume the entire reservation. These are not billing limits.
+
+The deadline stops new provider calls and limits provider timeouts. In-flight I/O, individual checks, Git operations and cleanup can finish later. A third identical patch following two consecutive rejections in the same recovery family pauses before another Gemini review. Inspect status before explicitly renewing with --retry-blocked. Other independent work can still finish.
 
 ## Verify without model calls
 

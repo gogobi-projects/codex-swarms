@@ -7,6 +7,7 @@ import tempfile
 from urllib.parse import urlsplit, unquote
 
 import workers
+import acceptance
 
 RUBRIC = ("Require working user flows, consistent interfaces and meaningful error handling. "
           "For web UIs require responsive layout, readable labels, aligned columns, "
@@ -253,7 +254,7 @@ def storage_recovery(context, page):
     check_history(page, recovered=True)
 
 
-def browser_check(folder, expense, recovery=False):
+def browser_check(folder, expense, recovery=False, steps=()):
     try:
         from playwright.sync_api import sync_playwright, Error
     except ImportError:
@@ -285,6 +286,11 @@ def browser_check(folder, expense, recovery=False):
                 page.set_default_timeout(5000)
                 page.on("pageerror", lambda e: errors.append("JavaScript exception: " + str(e)[:160]))
                 page.goto("https://swarm.invalid/index.html")
+                if steps:
+                    try:
+                        acceptance.exercise(page, steps)
+                    except ValueError as exc:
+                        errors.append(f"At {width}px {exc}")
                 if expense:
                     try:
                         clipped = mobile_controls(page) if width == 390 else None
@@ -352,18 +358,27 @@ def team_evidence(api, state):
 def final(api, state, suite):
     with tempfile.TemporaryDirectory() as tmp:
         images, errors = [], []
-        expense = "expense tracker" in state["goal"].lower()
+        contract = state.get("contract", {})
+        steps = contract.get("steps", [])
+        expense = not steps and "expense tracker" in state["goal"].lower()
         recovery = expense and any(STORAGE_TASK in t["assignment"] for t in state["tasks"])
         if Path("index.html").is_file():
             print("Checking desktop and phone layouts", flush=True)
-            images, errors = browser_check(Path(tmp), expense, recovery)
-        elif expense and "website" in state["goal"].lower():
+            if steps:
+                images, errors = browser_check(Path(tmp), expense, recovery, steps)
+            else:
+                images, errors = browser_check(Path(tmp), expense, recovery)
+        elif steps or (expense and "website" in state["goal"].lower()):
             errors.append("Missing index.html")
         if errors:
             print("Browser checks failed. Skipping Codex until checks pass.", flush=True)
             return False, " ".join(errors)[:1800]
         print("Codex reviewing integrated changes", flush=True)
+        teams = team_evidence(api, state)
+        if contract.get("teams") and sum(t["commit_count"] > 0 for t in teams.values()) != contract["teams"]:
+            return False, "Missing committed contributions from required teams"
         evidence = dict(goal=state["goal"], base=state["base"], checks=suite,
+                        frozen_acceptance=contract, browser_steps_passed_per_width=len(steps),
                         errors=errors, screenshots=len(images), expense_probe=bool(images and expense),
                         probe_results=("At both 1440px and 390px in separate profiles, SalaryQA income 100 "
                                        "and FoodQA expense 25 were submitted. Both names and 75 visible "
@@ -372,9 +387,12 @@ def final(api, state, suite):
                         storage_recovery=("Blocked localStorage on desktop. Restored access and clicked "
                                           "Retry. After adding $10 income and reloading, all three entries "
                                           "and 85 were visible." if recovery and images else None),
-                        teams=team_evidence(api, state),
+                        teams=teams,
                         reports=[t["report"][:180] for t in state["tasks"][-10:]])
-        prompt = ("Inspect git diff from base to HEAD selectively. Review attached screenshots "
+        prompt = ("Evaluate the original goal and frozen acceptance criteria. Do not add scope. "
+                  "For each blocker identify the unmet criterion or a reproducible material "
+                  "regression or data loss risk. Keep optional changes out of correction requests. "
+                  "Inspect git diff from base to HEAD selectively. Review attached screenshots "
                   "when present. Teams are scheduler workstreams. Their contribution samples "
                   "match task reports to Git commits. Verify with git show as needed. "
                   "Report all material blockers together. Distinguish optional "
@@ -454,7 +472,7 @@ def revisions(api, state, feedback):
               'Cover every functional blocker. Combine all fixes for a file in one task. '
               'Exactly one file per task. Preserve unrelated behavior. '
               'Return JSON {"tasks":["file1 | local instructions"]}. '
-              + json.dumps(dict(goal=state["goal"], files=list(owners), feedback=feedback)))
+              + json.dumps(dict(goal=state["goal"], acceptance=state.get("contract", {}), files=list(owners), feedback=feedback)))
     result = []
     plan = group_corrections(api.parse(api.leader(prompt), "tasks", 3), owners)
     for name, assignment in plan.items():

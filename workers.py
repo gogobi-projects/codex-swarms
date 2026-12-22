@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 9077)
+Total output lines: 702
+
 """Bounded Aider workers. Only the scheduler writes SQLite or integrates patches."""
 import concurrent.futures
 import json
@@ -304,13 +307,16 @@ def request_file(name, files, prompt, route, numbered=False):
             raise ValueError("Flash retry requires a supported Flash-Lite model")
         raw = swarm.leader("\n".join(m["content"] for m in body["messages"]), stage="Flash worker")
         return json.loads(raw)
-    req = urllib.request.Request("https://openrouter.ai/api/v1/chat/completions",
-                                 json.dumps(body).encode(), {"Content-Type": "application/json",
-                                 "Authorization": "Bearer " + os.environ[route[1]]})
     try:
-        with metrics.measure("OpenRouter worker") as row, urllib.request.urlopen(req, timeout=150) as response:
-            result = json.load(response)
+        with metrics.reservation(8192) as ticket, metrics.measure("OpenRouter worker") as row:
+            body["max_tokens"] = ticket["cap"]
+            req = urllib.request.Request("https://openrouter.ai/api/v1/chat/completions",
+                json.dumps(body).encode(), {"Content-Type":"application/json",
+                "Authorization":"Bearer " + os.environ[route[1]]})
+            with urllib.request.urlopen(req, timeout=metrics.timeout(150)) as response:
+                result = json.load(response)
             metrics.router(row, result)
+            metrics.account(ticket, row)
         if "error" in result:
             code = result["error"].get("code")
             raise ValueError(f"OpenRouter error {code if isinstance(code,int) else 'unknown'}")
@@ -353,9 +359,9 @@ def edit(root, paths, prompt, route):
                 "--no-git", "--no-auto-lint", "--no-auto-test", "--no-suggest-shell-commands",
                 "--no-analytics", "--no-check-update", "--no-stream", "--yes-always",
                 "--config", str(empty), "--env-file", str(empty), "--message-file", str(msg), *paths]
-        with metrics.measure("Aider CLI"):
+        with metrics.reservation(0), metrics.measure("Aider CLI"):
             proc = subprocess.run(args, cwd=box, env={**env(), "PYTHONUTF8": "1", key: os.environ[key]},
-                              capture_output=True, stdin=subprocess.DEVNULL, timeout=300)
+                              capture_output=True, stdin=subprocess.DEVNULL, timeout=metrics.timeout(300))
         if proc.returncode:
             raise aider_failure(proc)
         changes = {name: read(box, name) for name in paths}
@@ -363,17 +369,7 @@ def edit(root, paths, prompt, route):
             raise aider_failure(proc)
         for name, raw in changes.items():
             if not raw.strip():
-                raise AdapterError("Aider left an assigned file empty")
-            (root / name).parent.mkdir(parents=True, exist_ok=True)
-            (root / name).write_bytes(raw)
-
-
-def worker(base, state, task, args):
-    with metrics.measure(f"Task {task['id']} worker"):
-        return generate(base, state, task, args)
-
-
-def excerpt(source, assignment, limit=1600):
+                raise Adapter…77 tokens truncated…rpt(source, assignment, limit=1600):
     """Prefer matching lines and nearby interfaces, keeping the editable source intact."""
     if len(source) <= limit:
         return source
@@ -411,7 +407,7 @@ def generate(base, state, task, args):
                         related[name] = source
                     else:
                         related[name] = excerpt(source, task["assignment"])
-    prompt = json.dumps(dict(related_read_only=dict(list(related.items())[:3]), goal_context_only=state["goal"], team=task["brief"], task=task["assignment"],
+    prompt = json.dumps(dict(related_read_only=dict(list(related.items())[:3]), goal_context_only=state["goal"], acceptance=state.get("contract", {}), team=task["brief"], task=task["assignment"],
                              previous=history)) + "\nImplement only the task for the editable files. Use related files solely for matching IDs and interfaces. Never run commands."
     pool = routes(args)
     if task.get("reassign"):
@@ -516,7 +512,7 @@ def execute(db, args, api):
     if args.action == "run":
         if not os.getenv("GEMINI_API_KEY") or not os.getenv("GEMINI_MODEL"):
             raise ValueError("Set GEMINI_API_KEY and GEMINI_MODEL.")
-        mid = api.plan(db, args.goal, head)
+        mid = api.plan(db, args.goal, head, getattr(args, "spec", None))
     else:
         mid = args.mission
     print("Mission", mid, flush=True)
@@ -541,7 +537,7 @@ def execute(db, args, api):
     if getattr(args, "retry_blocked", False):
         with db:
             for t in state["tasks"]:
-                if t["report"] is None and len(recovery.failures(db, t)) >= recovery.LIMIT:
+                if t["report"] is None and recovery.blocked(db, t):
                     recovery.record(db, t, "reset", "Explicit retry budget renewal")
     remaining = getattr(args, "rounds", 1)
     prefix = f"REJECTED {head} "
@@ -567,6 +563,7 @@ def execute(db, args, api):
                 api.git("branch", "--show-current") != db.execute(
                     "SELECT branch FROM runs WHERE id=?", (mid,)).fetchone()[0]):
             raise ValueError("Repository changed during final review. Approval withheld.")
+        metrics.timeout(1)
         verdict = ("APPROVED " if approved else "REJECTED ") + head + " " + feedback
         with db:
             db.execute("UPDATE missions SET verdict=? WHERE id=?", (verdict, mid))
@@ -591,6 +588,10 @@ def reviewed_worker(base, state, job, args, api):
         patch, note = worker(base, state, job, args)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         return exc
+    import hashlib
+    fingerprint = hashlib.sha256(patch).hexdigest()[:12]
+    if job.get("_last_two") == [fingerprint, fingerprint]:
+        return patch, note, None
     return patch, note, quality.inspect_patch(api, state, job, patch, note)
 
 
@@ -611,7 +612,8 @@ def integrate(db, args, api, state, root, mid, head):
             futures = []
             for task in tasks:
                 previous = recovery.failures(db, task)
-                job = dict(task, reassign=len(previous) >= 4)
+                job = dict(task, reassign=len(previous) >= 4,
+                           _last_two=[r.split()[0] for r in previous[-2:]])
                 if previous:
                     job["brief"] += "\nPrevious blockers (historical context only): " + previous[-1][:400]
                 futures.append((job, executor.submit(reviewed_worker, head, state, job, args, api)))
@@ -648,7 +650,13 @@ def integrate(db, args, api, state, root, mid, head):
                                 reason = "No changes. Gemini found: " + why
                         ok = False
                     else:
-                        patch, note, (ok, reason) = result
+                        patch, note, decision = result
+                        if decision is None:
+                            with db:
+                                recovery.record(db, task, "repeat", "Same rejected patch three times")
+                            raise ValueError("Repeated rejected patch. Paused before another review. "
+                                             "Inspect status before --retry-blocked.")
+                        ok, reason = decision
                     if not ok:
                         review_task = dict(task, _review_files=job.get("_review_files", {}))
                         action, rows = recovery.handle(db, api, state, review_task, reason, patch, note)
@@ -669,6 +677,7 @@ def integrate(db, args, api, state, root, mid, head):
                         or api.git("branch", "--show-current") != db.execute(
                             "SELECT branch FROM runs WHERE id=?", (mid,)).fetchone()[0]):
                     raise ValueError("Working tree changed during run.")
+                metrics.timeout(1)
                 command(root, "apply", "--index", data=patch)
                 try:
                     check(root, targets(task), args.test)

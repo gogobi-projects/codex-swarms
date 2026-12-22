@@ -12,6 +12,7 @@ import time
 import urllib.error
 import urllib.request
 import swarm_metrics as metrics
+import acceptance
 
 
 def run(args, prompt=None):
@@ -19,7 +20,7 @@ def run(args, prompt=None):
     for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY"):
         env.pop(key, None)
     return subprocess.run(args, input=prompt, capture_output=True, check=True,
-                          encoding="utf-8", env=env, timeout=300).stdout.strip()
+                          encoding="utf-8", env=env, timeout=metrics.timeout(300) if prompt is not None else 300).stdout.strip()
 
 
 def git(*args):
@@ -33,7 +34,7 @@ def commander(prompt, images=()):
     args = [exe, "exec", "--sandbox", "read-only"]
     for image in images:
         args.extend(["--image", str(image)])
-    with metrics.measure("Codex CLI"):
+    with metrics.reservation(0), metrics.measure("Codex CLI"):
         return run([*args, "-"], prompt)
 
 
@@ -50,13 +51,17 @@ def leader(prompt, *, review=False, stage="Gemini leader"):
             "type": "object", "properties": {"approved": {"type": "boolean"},
             "feedback": {"type": "string"}}, "required": ["approved", "feedback"]})
         stage = "Gemini review"
-    request = urllib.request.Request(url, json.dumps(body).encode(),
-                                     {"x-goog-api-key": key, "Content-Type": "application/json"})
     for attempt in range(4):
         try:
-            with metrics.measure(stage) as row, urllib.request.urlopen(request, timeout=120) as response:
-                result = json.load(response)
+            cap = 8192 if stage == "Flash worker" else (1024 if review else 4096)
+            with metrics.reservation(cap) as ticket, metrics.measure(stage) as row:
+                body["generationConfig"]["maxOutputTokens"] = ticket["cap"]
+                request = urllib.request.Request(url, json.dumps(body).encode(),
+                    {"x-goog-api-key":key, "Content-Type":"application/json"})
+                with urllib.request.urlopen(request, timeout=metrics.timeout(120)) as response:
+                    result = json.load(response)
                 metrics.gemini(row, result)
+                metrics.account(ticket, row)
                 candidate = result["candidates"][0]
                 if candidate.get("finishReason") == "MAX_TOKENS":
                     raise ValueError("Gemini output truncated")
@@ -73,7 +78,7 @@ def leader(prompt, *, review=False, stage="Gemini leader"):
                                  "Retry the same goal later to reuse saved planning progress.") from exc
             delay = 2 ** (attempt + 1)
             print(f"Gemini HTTP {exc.code}. Retrying in {delay}s.", flush=True)
-            time.sleep(delay)
+            time.sleep(metrics.timeout(delay))
     return "".join(p.get("text", "") for p in parts if not p.get("thought"))
 
 
@@ -89,6 +94,7 @@ def parse(raw, field, limit):
 
 def initialize(db):
     db.executescript("""
+    CREATE TABLE IF NOT EXISTS contracts(mission INTEGER PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS missions(
       id INTEGER PRIMARY KEY, goal TEXT, base TEXT, verdict TEXT);
     CREATE TABLE IF NOT EXISTS tasks(
@@ -97,39 +103,47 @@ def initialize(db):
     """)
 
 
-def plan(db, goal, base):
+def plan(db, goal, base, spec=None):
+    spec = spec or {}
+    frozen = json.dumps(spec, sort_keys=True)
+    key = goal if not spec else json.dumps([goal, frozen])
     if not goal.strip():
         raise ValueError("Give a specific goal.")
     db.execute("CREATE TABLE IF NOT EXISTS drafts(goal TEXT, base TEXT, teams TEXT, "
                "rows_json TEXT, PRIMARY KEY(goal,base))")
     draft = db.execute("SELECT teams,rows_json FROM drafts WHERE goal=? AND base=?",
-                       (goal, base)).fetchone()
+                       (key, base)).fetchone()
     if draft:
         teams, rows = map(json.loads, draft)
         print("Reusing saved planning progress.", flush=True)
     else:
-        raw = commander('Inspect this project. Divide the goal into 1-3 ordered workstreams. '
+        raw = commander('Respect these fixed acceptance requirements. Only add observable criteria '
+                        'necessary for the goal. Use the exact team count if provided. ' + frozen +
+                        'Inspect this project. Divide the goal into 1-3 ordered workstreams. '
                         'Include testable acceptance criteria, file paths, shared design and interface contracts in each brief. Return only JSON '
                         '{"teams":["brief"]}. Never include secrets. Goal: ' + goal)
         teams = parse(raw, "teams", 3)
         rows = []
+        acceptance.validate_teams(spec, teams, rows)
         with db:
-            db.execute("INSERT INTO drafts VALUES(?,?,?,?)", (goal, base, json.dumps(teams), "[]"))
+            db.execute("INSERT INTO drafts VALUES(?,?,?,?)", (key, base, json.dumps(teams), "[]"))
     for i, brief in enumerate(teams, 1):
         if any(row[0] == i for row in rows):
             continue
-        context = dict(goal=goal, teams=teams, your_team=i, prior_assignments=[(team, job) for team, _, job in rows])
+        context = dict(goal=goal, acceptance=spec, teams=teams, your_team=i, prior_assignments=[(team, job) for team, _, job in rows])
         raw = leader('Lead the numbered team (1-based). For your team only create 1-3 '
                      'ordered development assignments with tests. Each assignment MUST start with a comma-separated list of 1-5 editable project-relative file paths followed by | then instructions. Example: src/app.py,tests/test_app.py | Add search. Keep teams independent with disjoint files. Estimate needed output before dispatch. Group related small changes. Split large changes by responsibility to target under 1500 output tokens per task. Avoid duplicate '
                      'work. Return only JSON {"tasks":["file.py | assignment"]}. Context: ' +
                      json.dumps(context))
         rows.extend((i, brief, task) for task in parse(raw, "tasks", 3))
+        acceptance.validate_teams(spec, teams, rows)
         with db:
             db.execute("UPDATE drafts SET rows_json=? WHERE goal=? AND base=?",
-                       (json.dumps(rows), goal, base))
+                       (json.dumps(rows), key, base))
     with db:
-        db.execute("DELETE FROM drafts WHERE goal=? AND base=?", (goal, base))
+        db.execute("DELETE FROM drafts WHERE goal=? AND base=?", (key, base))
         mid = db.execute("INSERT INTO missions(goal,base) VALUES(?,?)", (goal, base)).lastrowid
+        db.execute("INSERT INTO contracts VALUES(?,?)", (mid, json.dumps(dict(spec, briefs=teams))))
         db.executemany("INSERT INTO tasks(mission,team,brief,assignment) VALUES(?,?,?,?)",
                        [(mid, *row) for row in rows])
     return mid
@@ -140,7 +154,8 @@ def memory(db, mid):
     if not mission:
         raise ValueError("Unknown mission ID.")
     tasks = db.execute("SELECT * FROM tasks WHERE mission=? ORDER BY id", (mid,))
-    return {**dict(mission), "tasks": [dict(row) for row in tasks]}
+    contract = db.execute("SELECT data FROM contracts WHERE mission=?", (mid,)).fetchone()
+    return {**dict(mission), "contract":json.loads(contract[0]) if contract else {}, "tasks": [dict(row) for row in tasks]}
 
 
 def pending(state):
@@ -204,9 +219,13 @@ def main():
         sub = commands.add_parser(name)
         if name == "run":
             sub.add_argument("goal")
+            sub.add_argument("--acceptance", help="Fixed JSON requirements and browser checks")
         else:
             sub.add_argument("mission", type=int)
             sub.add_argument("--retry-blocked", action="store_true", help="Renew exhausted task recovery budgets")
+        sub.add_argument("--max-output-tokens", type=int, default=48000)
+        sub.add_argument("--max-seconds", type=int, default=300)
+        sub.add_argument("--max-calls", type=int, default=30)
         sub.add_argument("--jobs", choices=(1, 2, 3), default=2, type=int)
         sub.add_argument("--test", choices=("python", "node", "syntax"), default="syntax")
         sub.add_argument("--fast", action="store_true",
@@ -227,15 +246,26 @@ def main():
                 raise ValueError("Docker required for isolated verification. See README.md.")
             print(workers.check(root, [], args.test))
         return
+    if args.action == "run":
+        args.spec = acceptance.load(args.acceptance)
     os.chdir(git("rev-parse", "--show-toplevel"))
     db = sqlite3.connect(Path(git("rev-parse", "--absolute-git-dir")) / "swarms.sqlite")
     db.row_factory = sqlite3.Row
     initialize(db)
     if args.action in ("run", "resume"):
         import workers
+        if min(args.max_output_tokens, args.max_seconds, args.max_calls) <= 0:
+            parser.error("Budgets must be positive")
+        metrics.budget = metrics.Budget(args.max_output_tokens, args.max_seconds, args.max_calls)
         metrics.start(Path(git("rev-parse", "--absolute-git-dir")))
-        with metrics.measure("Run total"):
-            workers.execute(db, args, sys.modules[__name__])
+        try:
+            with metrics.measure("Run total"):
+                workers.execute(db, args, sys.modules[__name__])
+        finally:
+            print(f"Budget used: {args.max_calls - metrics.budget.calls} calls, "
+                  f"{args.max_output_tokens - metrics.budget.remaining} direct output tokens "
+                  "including unreleased reservations.", flush=True)
+            metrics.budget = None
     elif args.action == "plan":
         if git("status", "--porcelain"):
             raise ValueError("Start with a clean working tree for a meaningful review.")
@@ -262,5 +292,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, KeyError, IndexError, sqlite3.Error, subprocess.SubprocessError) as exc:
+    except (metrics.LimitReached, ValueError, OSError, KeyError, IndexError, sqlite3.Error, subprocess.SubprocessError) as exc:
         sys.exit(f"Swarm failed: {exc}")

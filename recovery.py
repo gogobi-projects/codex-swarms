@@ -40,6 +40,12 @@ def failures(db, task):
         ORDER BY seq""", (key, key))]
 
 
+def blocked(db, task):
+    last = db.execute("SELECT action FROM recovery_log WHERE family=? AND action IN "
+                      "('reset','repeat') ORDER BY seq DESC LIMIT 1", (family(db, task),)).fetchone()
+    return bool(last and last[0] == "repeat") or len(failures(db, task)) >= LIMIT
+
+
 def eligible(db, state, paused):
     # No successor may overtake a blocked team or touch a blocked file.
     held, files, ready, active = set(), set(), [], set()
@@ -49,7 +55,7 @@ def eligible(db, state, paused):
         key = family(db, task)
         paths = {p.casefold() for p in workers.targets(task)}
         if (key in active or task["id"] in paused or task["team"] in held or files & paths
-                or len(failures(db, task)) >= LIMIT):
+                or blocked(db, task)):
             held.add(task["team"])
             files.update(paths)
         else:
@@ -68,7 +74,7 @@ def redirect(api, state, task, reasons, patch):
             3:"Split the assignment into smaller independent subtasks.",
             4:"Reassign to a fresh worker with a different implementation strategy.",
             5:"As commander diagnose the repeated failures and give a minimal recovery plan."}[step]
-    data = dict(goal=state["goal"], current=task["assignment"], owners=owners,
+    data = dict(goal=state["goal"], acceptance=state.get("contract", {}), current=task["assignment"], owners=owners,
                 failures=reasons, candidate=patch.decode(errors="replace")[:14000],
                 queued=[t["assignment"][:300] for t in state["tasks"]
                         if t["report"] is None and t["id"] != task["id"]][:10])
@@ -77,8 +83,8 @@ def redirect(api, state, task, reasons, patch):
               'If a useful subset is fully correct, put ONLY a description of that completed '
               'subset in accepted for separate verification. Otherwise use an empty string. '
               'Keep all unfinished requirements in 1-3 small tasks. One path per task. '
-              'Use only listed paths. Put dynamic table rows in JS, layout in CSS and '
-              'form names, labels and value spans in HTML. Avoid duplicating queued work. '
+              'Use only listed paths. Preserve the original acceptance criteria. '
+              'Avoid duplicating queued work. '
               'If nothing accepted, first task must target a current file. '
               'Do not edit files or run commands. ' + json.dumps(data))
     raw = api.commander(prompt) if step == 5 else api.leader(prompt)

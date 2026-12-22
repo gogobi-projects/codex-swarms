@@ -52,3 +52,66 @@ def router(row, result):
     row.update(model=result.get("model"), input=usage.get("prompt_tokens"),
                output=usage.get("completion_tokens"), total=usage.get("total_tokens"),
                reasoning=(usage.get("completion_tokens_details") or {}).get("reasoning_tokens"))
+
+
+class LimitReached(RuntimeError):
+    """Stop dispatch without counting a budget stop as a bad patch."""
+
+
+class Budget:
+    def __init__(self, tokens, seconds, calls):
+        self.remaining = tokens
+        self.deadline = monotonic() + seconds
+        self.calls = calls
+        self.lock = threading.Lock()
+
+    def timeout(self, default):
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            raise LimitReached("Time budget exhausted. No further model requests.")
+        return min(default, remaining)
+
+    @contextmanager
+    def reserve(self, cap):
+        # Reserve under the lock before dispatching parallel work. Unknown usage,
+        # including ambiguous transport failures, consumes the reservation.
+        with self.lock:
+            self.timeout(1)
+            if self.calls <= 0:
+                raise LimitReached("Model call budget exhausted.")
+            allowed = min(self.remaining, cap)
+            if cap and allowed < 128:
+                raise LimitReached("Direct API output budget exhausted or reserved.")
+            self.remaining -= allowed
+            self.calls -= 1
+        receipt = {"cap":allowed}
+        try:
+            yield receipt
+        finally:
+            used = receipt.get("used")
+            if type(used) is int and 0 <= used <= allowed:
+                with self.lock:
+                    self.remaining += allowed-used
+
+
+budget = None
+
+
+def timeout(default):
+    return budget.timeout(default) if budget else default
+
+
+@contextmanager
+def reservation(cap):
+    if budget is None:
+        yield {"cap":cap}
+    else:
+        with budget.reserve(cap) as ticket:
+            yield ticket
+
+
+def account(ticket, row):
+    if type(row.get("total")) is int and type(row.get("input")) is int:
+        ticket["used"] = row["total"] - row["input"]
+    elif type(row.get("output")) is int and type(row.get("reasoning")) is int:
+        ticket["used"] = row["output"] + row["reasoning"]

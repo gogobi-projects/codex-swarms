@@ -336,13 +336,41 @@ class Integration(unittest.TestCase):
         self.assertEqual(len(recovery.failures(self.db, state["tasks"][2])), 2)
         self.assertEqual(swarm.git("rev-list", "--count", "main..HEAD"), "3")
 
-    def test_exhaustion_preserves_independent_work(self):
+    def test_repeat_pauses_before_third_review(self):
         import recovery
         def inspect(api, state, task, patch_bytes, note):
             return task["team"] == 2, "missing feature"
         plan = '{"tasks":["a.py | retry x"]}'
         with patch("workers.edit", side_effect=lambda r,p,*a: (r/p[0]).write_text("x=1")), \
                 patch("workers.direct_edit", side_effect=lambda r,p,*a: (r/p[0]).write_text("x=1")), \
+                patch("quality.inspect_patch", side_effect=inspect), \
+                patch("swarm.leader", side_effect=[plan,'{"tasks":["b.py | ui"]}',plan,plan,plan]), \
+                patch("swarm.commander", side_effect=['{"teams":["lib","ui"]}',plan]) as codex:
+            with self.assertRaisesRegex(ValueError,"paused"):
+                workers.execute(self.db, self.args, swarm)
+            self.assertEqual(codex.call_count, 1)
+            self.assertTrue(any(e["action"] == "repeat" for e in recovery.history(self.db,1)))
+            self.assertEqual(len(recovery.failures(self.db, dict(id=1))), 2)
+        self.assertTrue(Path("b.py").exists())
+        self.assertFalse(Path("a.py").exists())
+        self.args.action, self.args.mission = "resume", 1
+        with patch("workers.worker") as worker, self.assertRaisesRegex(ValueError,"paused"):
+            workers.execute(self.db, self.args, swarm)
+        worker.assert_not_called()
+        self.args.retry_blocked = True
+        with patch("workers.edit", side_effect=lambda r,p,*a: (r/p[0]).write_text("x=1")):
+            workers.execute(self.db, self.args, swarm)
+        self.assertTrue(Path("a.py").exists())
+        self.assertEqual(recovery.history(self.db,1)[-1]["action"], "reset")
+
+    def test_exhaustion_preserves_independent_work(self):
+        import recovery
+        versions = iter(range(10))
+        def inspect(api, state, task, patch_bytes, note):
+            return task["team"] == 2, "missing feature"
+        plan = '{"tasks":["a.py | retry x"]}'
+        with patch("workers.edit", side_effect=lambda r,p,*a: (r/p[0]).write_text(f"x={next(versions)}")), \
+                patch("workers.direct_edit", side_effect=lambda r,p,*a: (r/p[0]).write_text(f"x={next(versions)}")), \
                 patch("quality.inspect_patch", side_effect=inspect), \
                 patch("swarm.leader", side_effect=[plan,'{"tasks":["b.py | ui"]}',plan,plan,plan]), \
                 patch("swarm.commander", side_effect=['{"teams":["lib","ui"]}',plan]) as codex:
@@ -356,7 +384,7 @@ class Integration(unittest.TestCase):
             workers.execute(self.db, self.args, swarm)
         worker.assert_not_called()
         self.args.retry_blocked = True
-        with patch("workers.edit", side_effect=lambda r,p,*a: (r/p[0]).write_text("x=1")):
+        with patch("workers.edit", side_effect=lambda r,p,*a: (r/p[0]).write_text(f"x={next(versions)}")):
             workers.execute(self.db, self.args, swarm)
         self.assertTrue(Path("a.py").exists())
         self.assertEqual(recovery.history(self.db,1)[-1]["action"], "reset")
