@@ -73,9 +73,9 @@ class Deadline(ValueError):
 
 
 @contextmanager
-def attempt(label, options=None):
+def attempt(label, options=None, seconds=None):
     _local.options = options or {}
-    _local.end = monotonic() + SECONDS
+    _local.end = monotonic() + min(SECONDS, seconds or SECONDS)
     try:
         with progress(label):
             yield
@@ -221,6 +221,12 @@ class Pool:
             samples = self.stats.setdefault(key, [])
             samples.append(seconds if ok else 90)
             del samples[:-12]
+
+    def proven(self, model, kind):
+        with self.lock:
+            # Rejected samples carry a 90-second penalty. Keep the full window
+            # for a model with a recent approved edit for this file type.
+            return any(t < 90 for t in self.stats.get((model,kind), [])[-3:])
 
     def pick(self, kind, avoid=None):
         with self.lock:

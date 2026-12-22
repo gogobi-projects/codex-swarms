@@ -148,3 +148,12 @@ class RoutingTests(unittest.TestCase):
         gate.notice({"scope":"daily"})
         with self.assertRaisesRegex(ValueError,"daily limit"):
             gate.wait()
+
+    def test_unproven_fallback_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = routing.Pool(["v/a:free"],Path(tmp)/"stats.sqlite")
+            pool.record("v/a:free",".js",3,True)
+            self.assertTrue(pool.proven("v/a:free",".js"))
+            self.assertFalse(pool.proven("v/a:free",".css"))
+            with routing.attempt("test",seconds=25):
+                self.assertTrue(24 < routing.remaining() <= 25)

@@ -9,6 +9,7 @@ from urllib.parse import urlsplit, unquote
 import workers
 import acceptance
 import blueprint
+import swarm_metrics as metrics
 
 RUBRIC = ("Require working user flows, consistent interfaces and meaningful error handling. "
           "For web UIs require responsive layout, readable labels, aligned columns, "
@@ -436,6 +437,8 @@ def final(api, state, suite):
                   "alone do not prove functionality. Do not edit or run project code. " +
                   RUBRIC + response_format + json.dumps(evidence))
         for attempt in range(2):
+            if metrics.timeout(300) < 20:
+                raise metrics.LimitReached("Less than 20s left for Codex. Resume for final review.")
             response = api.commander(prompt, images)
             if not visual:
                 break
@@ -501,14 +504,25 @@ def revisions(api, state, feedback):
                              r"\b(?:give|add|replace|change|update)\b.{0,45}"
                              r"(?:heading|section|markup|html element|aria-|<h[1-6]>)", feedback, re.I)
     needs_styles = re.search(r"\b(?:gap|margin|padding|spacing|breakpoint|font-size)\b", feedback, re.I)
+    # Reviewers may describe data bugs without mentioning a filename.
+    logic = re.search(r"\.js\b|javascript|\b(?:local)?storage\b|\bexception\b|\bdata loss\b|"
+                      r"\b(?:saved|stored|storing|reloading|discard|persisted)\b|"
+                      r"\bvalidate\b|\bsafe integers?\b|functional defects?", feedback, re.I)
+    scripts = [name for name in owners if name.endswith(".js") and "test" not in Path(name).parts
+               and not name.startswith("tests/")]
+    data_fix = re.search(r"\b(?:discard|validate|reject|restore|reset)\b.{0,100}"
+                         r"(?:pair|saved|stored|invalid|safe integers?)", feedback, re.I)
     if (len(styles) == len(markup) == 1 and needs_markup and needs_styles
-            and not re.search(r"\.js\b|javascript|\bstorage\b|\bexception\b|\bdata loss\b", feedback, re.I)):
-        print("Scheduling independent markup and style corrections together", flush=True)
+            and (not logic or (data_fix and len(scripts) == 1))):
+        scopes = [(styles[0], "Fix only reported CSS defects. Check combined margins and gaps."),
+                  (markup[0], "Fix only markup and accessibility defects. Preserve selectors.")]
+        if logic:
+            scopes.append((scripts[0], "Fix the reported functional and saved-data defects only."))
+        print("Scheduling independent corrections for", [name for name,_ in scopes], flush=True)
         return [(state["id"], owners[name]["team"], "Parallel UI revision. " + scope,
-                 name + " | " + scope + " Review for context: " + feedback[:1800])
-                for name, scope in [(styles[0], "Fix only reported CSS defects. Leave markup to the other task."),
-                                    (markup[0], "Fix only reported markup and accessibility defects. Preserve selectors. Leave styling to the other task.")]]
-    if len(styles) == 1 and not needs_markup and layout_only(feedback):
+                 name + " | " + scope + " Other files are assigned separately. Review for context: "
+                 + feedback[:1800]) for name,scope in scopes]
+    if len(styles) == 1 and not needs_markup and not logic and layout_only(feedback):
         name = styles[0]
         print("Routing layout feedback directly to", name, flush=True)
         detail = ("Fix the reported layout only. " + feedback[:1800])

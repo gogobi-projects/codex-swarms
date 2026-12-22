@@ -140,3 +140,24 @@ class ContractTests(unittest.TestCase):
         self.assertTrue(swarm.memory(db,1)["verdict"].startswith("APPROVED"))
         self.assertEqual(swarm.git("rev-list","--count","main..HEAD"),"3")
         self.assertEqual(swarm.git("status","--porcelain"),"")
+
+    def test_short_review_budget_does_not_dispatch_codex(self):
+        api = Mock()
+        with patch.object(metrics,"budget",metrics.Budget(3000,1.33,5)), \
+                self.assertRaisesRegex(metrics.LimitReached,"20s left"):
+            quality.final(api,dict(goal="demo",base="abc",tasks=[]),"ok")
+        api.commander.assert_not_called()
+
+    def test_mixed_review_keeps_storage_correction(self):
+        api = Mock()
+        state = dict(id=1,goal="scoreboard",tasks=[
+            dict(team=1,assignment="index.html,styles.css | scoreboard"),
+            dict(team=2,assignment="app.js | controller")])
+        feedback = ("Center controls with an 8px gap. Storing a negative score and reloading "
+                    "keeps the other score. Validate both fields as nonnegative safe integers "
+                    "and discard the entire saved pair if either fails. "
+                    "Give each display role=status and aria-live=polite.")
+        rows = quality.revisions(api,state,feedback)
+        self.assertEqual({row[3].split(" | ")[0]:row[1] for row in rows},
+                         {"styles.css":1,"index.html":1,"app.js":2})
+        api.leader.assert_not_called()

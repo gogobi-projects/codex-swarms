@@ -493,7 +493,9 @@ def generate(base, state, task, args):
                             (root / name).write_bytes(saved[name].encode())
                     elif direct:
                         with routing.attempt(f"Task {task['id']} {route[0]}",
-                                             router.settings.get(previous_model) if adaptive else None):
+                                             router.settings.get(previous_model) if adaptive else None,
+                                             seconds=25 if adaptive and getattr(args, "flash_retry", False)
+                                             and not router.proven(previous_model, kind) else None):
                             if numbered:
                                 direct_edit(root, paths, prompt, route, numbered=True)
                             else:
@@ -650,7 +652,12 @@ def execute(db, args, api):
         state = api.memory(db, mid)
         evidence = check(root, [], args.test)
         with metrics.measure("Integrated review including browser and Codex"):
-            approved, feedback = quality.final(api, state, evidence)
+            try:
+                approved, feedback = quality.final(api, state, evidence)
+            except subprocess.TimeoutExpired:
+                raise metrics.LimitReached(
+                    f"Final review timed out. Completed work retained. Resume mission {mid} for review."
+                ) from None
         if (api.git("rev-parse", "HEAD") != head or api.git("status", "--porcelain") or
                 api.git("branch", "--show-current") != db.execute(
                     "SELECT branch FROM runs WHERE id=?", (mid,)).fetchone()[0]):

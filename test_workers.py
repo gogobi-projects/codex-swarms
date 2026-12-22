@@ -570,3 +570,20 @@ class Integration(unittest.TestCase):
         result = workers.excerpt(("irrelevant data\n"*500)+"function updateBalance() {}", "fix updateBalance")
         self.assertIn("updateBalance", result)
         self.assertLessEqual(len(result), 1600)
+
+    def test_final_timeout_resumes_without_work_or_replanning(self):
+        import subprocess
+        import swarm_metrics as metrics
+        with patch("workers.edit",side_effect=lambda r,p,*a:(r/p[0]).write_text("x=1")), \
+                patch("quality.final",side_effect=subprocess.TimeoutExpired("codex",1.33)), \
+                self.assertRaisesRegex(metrics.LimitReached,"Final review timed out"):
+            workers.execute(self.db,self.args,swarm)
+        head = swarm.git("rev-parse","HEAD")
+        state = swarm.memory(self.db,1)
+        self.assertIsNone(swarm.pending(state))
+        self.assertFalse(state["verdict"])
+        self.args.action,self.args.mission = "resume",1
+        with patch("workers.worker",side_effect=AssertionError("unexpected edit")), \
+                patch("swarm.plan",side_effect=AssertionError("unexpected plan")):
+            workers.execute(self.db,self.args,swarm)
+        self.assertTrue(swarm.memory(self.db,1)["verdict"].startswith("APPROVED "+head))

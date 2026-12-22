@@ -1,4 +1,4 @@
-# Codex Swarms v0.8.1
+# Codex Swarms v0.8.2
 
 Start with a clean Git project and a goal. Codex specifies the architecture, team responsibilities, file owners, shared interfaces, decisions and acceptance checks. For web interfaces it also defines the visual direction, colors, typography, layout and responsive behavior. Gemini divides each team's work into up to three assignments. The scheduler checks file coverage and ownership before dispatch, then checks and commits worker changes on a local swarm branch. No automatic push or merge.
 
@@ -16,7 +16,7 @@ To continue a paused benchmark, enter its generated folder and run `python "$HOM
 
 The scheduler favors low latency and Gemini-approved work by file extension. A failed model is deprioritized for the run. A second attempt chooses a different free route when available. The fallback router can select the same underlying model. Pass `--flash-retry` to allow Flash-Lite for second attempts instead, or `--fast` to use Flash-Lite for all edits. Both consume Gemini quota. The controller still uses Gemini for planning and review.
 
-Each direct edit attempt has 60 seconds for all its model requests combined. A separate Python process handles HTTP so a slow response can be stopped. The controller prints progress every ten seconds during direct edits, task reviews and Codex calls. The deadline excludes setup, local checks and review. A terminated client cannot guarantee remote cancellation. Unknown output usage retains its reservation. OpenRouter receives a 512-token reasoning request where supported and a total output cap of 4096 for edits or 6144 for new files.
+Each direct edit attempt has up to 60 seconds for all its model requests combined. With both `--adaptive` and `--flash-retry`, an unproven free route gets 25 seconds before fallback. A route with an approved edit among its last three samples for that extension retains the full window. A separate Python process handles HTTP so a slow response can be stopped. The controller prints progress every ten seconds during direct edits, task reviews and Codex calls. The deadline excludes setup, local checks and review. A terminated client cannot guarantee remote cancellation. Unknown output usage retains its reservation. OpenRouter receives a 512-token reasoning request where supported and a total output cap of 4096 for edits or 6144 for new files.
 
 The most recent 500 model, extension, duration and outcome samples are shared locally in `$HOME/.codex-swarms/routing.sqlite`. Delete that file between runs to clear the history. The summary estimates free output share using reported direct worker tokens less known OpenRouter reasoning. It excludes planning, review and unmeasured requests. It cannot establish the fraction of accepted code or provider charges.
 
@@ -59,6 +59,8 @@ Only criteria are required. Optional owners map every editable path to a team nu
 ## Run limits
 
 Run and resume each start a fresh budget. Default limits are --max-calls 30, --max-output-tokens 48000 and --max-seconds 300. A Gemini or OpenRouter request, including each retry, counts as one call. Codex and Aider each count once per CLI invocation regardless of their internal requests. The output budget limits direct API generation only. It excludes input tokens and CLI token usage. Concurrent calls reserve their maximum output before sending. Known unused tokens return to the pool. Missing usage and transport errors can consume the entire reservation. These are not billing limits.
+
+The controller pauses before starting Codex final review with less than 20 seconds left. Resume the same mission for another review window. A review timeout preserves completed tasks and withholds approval.
 
 The deadline stops new provider calls and limits provider timeouts. In-flight I/O, individual checks, Git operations and cleanup can finish later. A third identical patch following two consecutive rejections in the same recovery family pauses before another Gemini review. Inspect status before explicitly renewing with --retry-blocked. Other independent work can still finish.
 
