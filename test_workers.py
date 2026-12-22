@@ -300,3 +300,24 @@ class Integration(unittest.TestCase):
             workers.execute(self.db, self.args, swarm)
         self.assertEqual(base, swarm.git("rev-parse","HEAD"))
         self.assertIsNone(swarm.pending(swarm.memory(self.db, 1)))
+
+    def test_fast_mode_bypasses_router_and_aider(self):
+        import json
+        self.args.fast = True
+        def fake(prompt, **kwargs):
+            if kwargs.get("stage") == "Flash worker":
+                name = json.loads(prompt.splitlines()[-1])["target"]
+                return json.dumps({name:"x = 2"})
+            return '{"tasks":["a.py | make x"]}' if '"your_team": 1' in prompt else '{"tasks":["b.py | make x"]}'
+        with patch.dict(os.environ, GEMINI_MODEL="gemini-3.5-flash-lite", OPENROUTER_API_KEY=""), \
+                patch("swarm.leader", side_effect=fake), patch("workers.edit") as aider, \
+                patch("workers.shutil.which",return_value=None):
+            workers.execute(self.db, self.args, swarm)
+            aider.assert_not_called()
+        for t in swarm.memory(self.db,1)["tasks"]:
+            self.assertIn("gemini-flash-lite attempt 1", t["report"])
+
+    def test_excerpt(self):
+        result = workers.excerpt(("irrelevant data\n"*500)+"function updateBalance() {}", "fix updateBalance")
+        self.assertIn("updateBalance", result)
+        self.assertLessEqual(len(result), 1600)

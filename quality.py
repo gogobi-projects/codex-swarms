@@ -24,6 +24,20 @@ def decision(raw):
     return data["approved"], data["feedback"].strip()[:1500]
 
 
+def review_decision(api, prompt):
+    # One extra review of the same submission. Never infer approval from prose.
+    for attempt in range(2):
+        try:
+            return decision(api.leader(prompt, review=True))
+        except (json.JSONDecodeError, IndexError, KeyError, ValueError) as exc:
+            malformed = (isinstance(exc, (json.JSONDecodeError, IndexError, KeyError)) or
+                         str(exc).startswith(("Invalid review response", "Gemini output truncated")))
+            if attempt or not malformed:
+                raise
+            print("Invalid verdict. Retrying review only.", flush=True)
+            prompt = "Use a JSON boolean approved and a nonempty feedback string. " + prompt
+
+
 def inspect_patch(api, state, task, patch, note):
     print(f"Gemini reviewing task {task['id']}", flush=True)
     text = patch.decode(errors="replace")
@@ -33,13 +47,13 @@ def inspect_patch(api, state, task, patch, note):
     if all(name.endswith(".html") for name in paths) and any(
             line.startswith("+") and re.search(r">\s*\\n\s*<", line) for line in text.splitlines()):
         return False, "Use actual line breaks between HTML elements instead of literal backslash-n."
-    return decision(api.leader(
+    return review_decision(api,
         "Judge only the requested changes in editable files. Reject defects introduced by this "
         "patch and missing assigned work. Do not require edits to other files. CSS layout, "
         "JS behavior and HTML structure belong to their respective owners unless inline. "
         "The integrated review handles cross-file behavior and appearance. "
         + FORMAT + json.dumps(dict(editable=paths, assignment=task["assignment"],
-                                  checks=note, diff=text))))
+                                  checks=note, diff=text)))
 
 
 def tracker(page):

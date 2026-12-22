@@ -1,6 +1,21 @@
-# Codex Swarms v0.3.1
+# Codex Swarms v0.4
 
 Give a clean Git project a goal. Codex proposes up to three teams. One Gemini request per team creates up to three tasks each. Aider edits files using cloud models. The scheduler checks the results, commits them to a local swarm branch and records progress in SQLite. No automatic push or merge.
+
+## Fast mode and timing
+
+For a previously initialized mission, run these commands in the target project after pulling the update.
+
+```powershell
+$env:GEMINI_MODEL = "gemini-3.5-flash-lite"
+python $swarm resume 1 --jobs 2 --rounds 1 --fast
+```
+
+The optional --fast flag on run and resume uses Gemini Flash-Lite for both editing attempts, including the first one. It bypasses Aider, Groq and OpenRouter. It requires the existing Gemini key and a supported Flash-Lite model. It sends assigned source and related excerpts to Google and uses additional Gemini quota. Check billing before enabling it. Gemini patch review and Codex final inspection remain mandatory. A malformed Gemini verdict gets one more review of the same patch. Persistent invalid verdicts still pause integration.
+
+New plans ask Gemini to estimate output and split large tasks in the existing planning request. The 1,500-token target is advisory. Workers retain complete editable files while related files contribute up to 1,600 characters each, selected by assignment terms and interface markers. The scheduler still serializes dependent tasks.
+
+Each run prints wall time and appends measurements to swarm-metrics.jsonl in the Git metadata directory. Compare Run total across equivalent missions. Stages overlap and must not be added together. Direct API calls include counters when providers return them. OpenRouter completion counts may include reasoning. Gemini reports thoughts separately. CLI tools report elapsed time only. Metrics omit prompts, code, credentials and response text. Previously completed runs cannot be measured retroactively.
 
 ## Upgrade an existing mission
 

@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import uuid
 import urllib.request
+import swarm_metrics as metrics
 import urllib.error
 
 
@@ -31,6 +32,10 @@ def direct_mode():
 
 
 def routes(args):
+    if getattr(args, "fast", False):
+        if os.getenv("GEMINI_MODEL") not in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+            raise ValueError("--fast requires Gemini 3.5 or 3.1 Flash-Lite")
+        return [FLASH]
     if direct_mode():
         if not os.getenv("OPENROUTER_API_KEY"):
             raise ValueError("Direct mode requires OPENROUTER_API_KEY")
@@ -83,7 +88,9 @@ def check(root, names, suite):
         elif name.endswith((".js", ".cjs", ".mjs")):
             result = subprocess.run(["node", "--check", str(root / name)], env=env(), capture_output=True, timeout=15)
             if result.returncode:
-                raise ValueError("Invalid JavaScript: " + result.stderr.decode(errors="replace")[:400])
+                diagnostic = result.stderr.decode(errors="replace").replace(str(root / name), name)
+                detail = next((s for s in diagnostic.splitlines() if "SyntaxError" in s), "")
+                raise ValueError(f"Invalid JavaScript {diagnostic.splitlines()[0] if diagnostic else name} {detail}")
     if suite == "syntax":
         return
     image, cmd = (("python:3.12-slim", ["python", "-B", "-m", "unittest", "discover", "-s", "tests"])
@@ -226,14 +233,15 @@ def request_file(name, files, prompt, route, numbered=False):
         import swarm
         if os.getenv("GEMINI_MODEL") not in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
             raise ValueError("Flash retry requires a supported Flash-Lite model")
-        raw = swarm.leader("\n".join(m["content"] for m in body["messages"]))
+        raw = swarm.leader("\n".join(m["content"] for m in body["messages"]), stage="Flash worker")
         return json.loads(raw)
     req = urllib.request.Request("https://openrouter.ai/api/v1/chat/completions",
                                  json.dumps(body).encode(), {"Content-Type": "application/json",
                                  "Authorization": "Bearer " + os.environ[route[1]]})
     try:
-        with urllib.request.urlopen(req, timeout=150) as response:
+        with metrics.measure("OpenRouter worker") as row, urllib.request.urlopen(req, timeout=150) as response:
             result = json.load(response)
+            metrics.router(row, result)
         if "error" in result:
             code = result["error"].get("code")
             raise ValueError(f"OpenRouter error {code if isinstance(code,int) else 'unknown'}")
@@ -276,7 +284,8 @@ def edit(root, paths, prompt, route):
                 "--no-git", "--no-auto-lint", "--no-auto-test", "--no-suggest-shell-commands",
                 "--no-analytics", "--no-check-update", "--no-stream", "--yes-always",
                 "--config", str(empty), "--env-file", str(empty), "--message-file", str(msg), *paths]
-        proc = subprocess.run(args, cwd=box, env={**env(), "PYTHONUTF8": "1", key: os.environ[key]},
+        with metrics.measure("Aider CLI"):
+            proc = subprocess.run(args, cwd=box, env={**env(), "PYTHONUTF8": "1", key: os.environ[key]},
                               capture_output=True, stdin=subprocess.DEVNULL, timeout=300)
         if proc.returncode:
             raise aider_failure(proc)
@@ -291,14 +300,44 @@ def edit(root, paths, prompt, route):
 
 
 def worker(base, state, task, args):
+    with metrics.measure(f"Task {task['id']} worker"):
+        return generate(base, state, task, args)
+
+
+def excerpt(source, assignment, limit=1600):
+    """Prefer matching lines and nearby interfaces, keeping the editable source intact."""
+    if len(source) <= limit:
+        return source
+    terms = set(re.findall(r"[a-z0-9_-]{4,}", assignment.lower()))
+    lines = source.splitlines()
+    scores = []
+    for i, line in enumerate(lines):
+        score = len(terms.intersection(re.findall(r"[a-z0-9_-]{4,}", line.lower())))
+        interface = re.search(r"id=|name=|class=|function |querySelector|getElementById|@media", line)
+        scores.append((score * 5 + int(bool(interface)), -i))
+    selected = {}
+    remaining = limit
+    for _, neg in sorted(scores, reverse=True):
+        for i in (-neg, -neg+1, -neg-1):
+            if i not in selected and 0 <= i < len(lines):
+                fragment = f"{i+1}: {lines[i][:300]}"
+                if len(fragment)+1 <= remaining:
+                    selected[i] = fragment
+                    remaining -= len(fragment)+1
+        if remaining < 40:
+            break
+    return "\n".join(selected[i] for i in sorted(selected))
+
+
+def generate(base, state, task, args):
     paths = targets(task)
     history = [t["report"][:200] for t in state["tasks"] if t["report"]][-4:]
     related = {}
     for previous in state["tasks"]:
         if previous["report"]:
             for name in targets(previous):
-                if name not in paths and name.endswith((".html", ".css", ".js")):
-                    related[name] = read(Path.cwd(), name).decode()[:3000]
+                if name not in paths and name not in related and name.endswith((".html", ".css", ".js")):
+                    related[name] = excerpt(read(Path.cwd(), name).decode(), task["assignment"])
     prompt = json.dumps(dict(related_read_only=dict(list(related.items())[:3]), goal_context_only=state["goal"], team=task["brief"], task=task["assignment"],
                              previous=history)) + "\nImplement only the task for the editable files. Use related files solely for matching IDs and interfaces. Never run commands."
     pool = routes(args)
@@ -309,8 +348,8 @@ def worker(base, state, task, args):
         root = Path(tmp).resolve() / "job"
         command(".", "worktree", "add", "--detach", str(root), base)
         try:
-            numbered = bool(task.get("reassign") and direct_mode())
-            direct = direct_mode() or (task.get("reassign", False) and len(pool) == 1
+            numbered = pool[0] == FLASH or bool(task.get("reassign") and direct_mode())
+            direct = pool[0] == FLASH or direct_mode() or (task.get("reassign", False) and len(pool) == 1
                                        and pool[0][1] == "OPENROUTER_API_KEY")
             truncations = 0
             for attempt in range(2):
@@ -371,10 +410,10 @@ def execute(db, args, api):
     if not os.getenv("GEMINI_API_KEY") or not os.getenv("GEMINI_MODEL"):
         raise ValueError("Set Gemini credentials for mandatory review.")
     routes(args)
-    if getattr(args, "flash_retry", False) and (not direct_mode() or
+    if not getattr(args, "fast", False) and getattr(args, "flash_retry", False) and (not direct_mode() or
             os.getenv("GEMINI_MODEL") not in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")):
         raise ValueError("Set SWARM_DIRECT=1 and GEMINI_MODEL to gemini-3.5-flash-lite or gemini-3.1-flash-lite.")
-    if not direct_mode() and not shutil.which("aider"):
+    if not getattr(args, "fast", False) and not direct_mode() and not shutil.which("aider"):
         raise ValueError("Install aider-chat first.")
     if args.test != "syntax":
         image = "python:3.12-slim" if args.test == "python" else "node:22-slim"
@@ -424,7 +463,8 @@ def execute(db, args, api):
         head = integrate(db, args, api, state, root, mid, head)
         state = api.memory(db, mid)
         check(root, [], args.test)
-        approved, feedback = quality.final(api, state, args.test)
+        with metrics.measure("Integrated review including browser and Codex"):
+            approved, feedback = quality.final(api, state, args.test)
         if (api.git("rev-parse", "HEAD") != head or api.git("status", "--porcelain") or
                 api.git("branch", "--show-current") != db.execute(
                     "SELECT branch FROM runs WHERE id=?", (mid,)).fetchone()[0]):
@@ -482,11 +522,11 @@ def integrate(db, args, api, state, root, mid, head):
                         if reason.endswith("No changes returned"):
                             existing = {p: read(root, p).decode() for p in targets(task)}
                             if all(existing.values()) and sum(map(len, existing.values())) <= 24000:
-                                satisfied, why = quality.decision(api.leader(
+                                satisfied, why = quality.review_decision(api,
                                     "Verify every assigned requirement against the current files. "
                                     "Approve only if already implemented, citing concrete code evidence. "
                                     "Reject if uncertain. " + quality.FORMAT +
-                                    json.dumps(dict(assignment=task["assignment"], files=existing))))
+                                    json.dumps(dict(assignment=task["assignment"], files=existing)))
                                 if satisfied:
                                     check(root, targets(task), args.test)
                                     if api.git("rev-parse", "HEAD") != head or api.git("status", "--porcelain"):

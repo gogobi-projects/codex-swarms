@@ -88,3 +88,34 @@ class Gates(unittest.TestCase):
         self.assertTrue(quality.inspect_patch(api, {}, task, b"+<label>Name</label>", "ok")[0])
         self.assertNotIn("global layout", api.leader.call_args.args[0])
         self.assertFalse(quality.inspect_patch(api, {}, task, br"+</label>\n<input>", "ok")[0])
+
+    def test_review_only_retry(self):
+        api = Mock()
+        api.leader.side_effect = ['{"approved":"yes"}','{"approved":true,"feedback":"correct"}']
+        self.assertTrue(quality.review_decision(api,"diff")[0])
+        self.assertEqual(api.leader.call_count, 2)
+        self.assertTrue(api.leader.call_args.kwargs["review"])
+        self.assertIn("diff",api.leader.call_args.args[0])
+
+    def test_bad_reviews_never_approve(self):
+        api = Mock()
+        api.leader.return_value = '{}'
+        with self.assertRaisesRegex(ValueError,"Approval withheld"):
+            quality.review_decision(api,"diff")
+        self.assertEqual(api.leader.call_count, 2)
+
+    def test_usage_log(self):
+        import json
+        import swarm_metrics as metrics
+        with tempfile.TemporaryDirectory() as tmp, patch.object(metrics,"_path",None):
+            metrics.start(Path(tmp))
+            with metrics.measure("OpenRouter worker") as row:
+                metrics.router(row, {"choices":["private"],"usage":{"completion_tokens":8192,
+                    "completion_tokens_details":{"reasoning_tokens":7989}}})
+            with metrics.measure("Gemini review") as row:
+                metrics.gemini(row, {"usageMetadata":{"promptTokenCount":99,"thoughtsTokenCount":10}})
+            raw = metrics._path.read_text()
+            self.assertNotIn("private",raw)
+            first, second = map(json.loads,raw.splitlines())
+            self.assertEqual(first["reasoning"],7989)
+            self.assertEqual(second["input"],99)

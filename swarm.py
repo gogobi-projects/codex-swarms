@@ -11,6 +11,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import swarm_metrics as metrics
 
 
 def run(args, prompt=None):
@@ -32,10 +33,11 @@ def commander(prompt, images=()):
     args = [exe, "exec", "--sandbox", "read-only"]
     for image in images:
         args.extend(["--image", str(image)])
-    return run([*args, "-"], prompt)
+    with metrics.measure("Codex CLI"):
+        return run([*args, "-"], prompt)
 
 
-def leader(prompt):
+def leader(prompt, *, review=False, stage="Gemini leader"):
     key = os.environ.get("GEMINI_API_KEY")
     model = os.environ.get("GEMINI_MODEL", "")
     if not key or not re.fullmatch(r"gemini-[a-z0-9.-]*-(?:pro|flash)(?:-[a-z0-9.-]+)?", model):
@@ -43,12 +45,19 @@ def leader(prompt):
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     body = {"contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"responseMimeType": "application/json"}}
+    if review:
+        body["generationConfig"].update(responseJsonSchema={
+            "type": "object", "properties": {"approved": {"type": "boolean"},
+            "feedback": {"type": "string"}}, "required": ["approved", "feedback"]})
+        stage = "Gemini review"
     request = urllib.request.Request(url, json.dumps(body).encode(),
                                      {"x-goog-api-key": key, "Content-Type": "application/json"})
     for attempt in range(4):
         try:
-            with urllib.request.urlopen(request, timeout=120) as response:
-                candidate = json.load(response)["candidates"][0]
+            with metrics.measure(stage) as row, urllib.request.urlopen(request, timeout=120) as response:
+                result = json.load(response)
+                metrics.gemini(row, result)
+                candidate = result["candidates"][0]
                 if candidate.get("finishReason") == "MAX_TOKENS":
                     raise ValueError("Gemini output truncated")
                 parts = candidate["content"]["parts"]
@@ -109,9 +118,9 @@ def plan(db, goal, base):
     for i, brief in enumerate(teams, 1):
         if any(row[0] == i for row in rows):
             continue
-        context = dict(goal=goal, teams=teams, your_team=i, prior_assignments=rows)
+        context = dict(goal=goal, teams=teams, your_team=i, prior_assignments=[(team, job) for team, _, job in rows])
         raw = leader('Lead the numbered team (1-based). For your team only create 1-3 '
-                     'ordered development assignments with tests. Each assignment MUST start with a comma-separated list of 1-5 editable project-relative file paths followed by | then instructions. Example: src/app.py,tests/test_app.py | Add search. Keep teams independent with disjoint files. Avoid duplicate '
+                     'ordered development assignments with tests. Each assignment MUST start with a comma-separated list of 1-5 editable project-relative file paths followed by | then instructions. Example: src/app.py,tests/test_app.py | Add search. Keep teams independent with disjoint files. Estimate needed output before dispatch. Group related small changes. Split large changes by responsibility to target under 1500 output tokens per task. Avoid duplicate '
                      'work. Return only JSON {"tasks":["file.py | assignment"]}. Context: ' +
                      json.dumps(context))
         rows.extend((i, brief, task) for task in parse(raw, "tasks", 3))
@@ -196,6 +205,8 @@ def main():
             sub.add_argument("--retry-blocked", action="store_true", help="Renew exhausted task recovery budgets")
         sub.add_argument("--jobs", choices=(1, 2, 3), default=2, type=int)
         sub.add_argument("--test", choices=("python", "node", "syntax"), default="syntax")
+        sub.add_argument("--fast", action="store_true",
+                         help="Use Gemini Flash-Lite directly for edits, skipping Aider and OpenRouter")
         sub.add_argument("--flash-retry", action="store_true",
                          help="Allow Gemini Flash-Lite to edit files on the second direct attempt")
         sub.add_argument("--groq-free", action="store_true")
@@ -208,7 +219,9 @@ def main():
     initialize(db)
     if args.action in ("run", "resume"):
         import workers
-        workers.execute(db, args, sys.modules[__name__])
+        metrics.start(Path(git("rev-parse", "--absolute-git-dir")))
+        with metrics.measure("Run total"):
+            workers.execute(db, args, sys.modules[__name__])
     elif args.action == "plan":
         if git("status", "--porcelain"):
             raise ValueError("Start with a clean working tree for a meaningful review.")
