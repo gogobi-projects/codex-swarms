@@ -84,3 +84,24 @@ class Workflow(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Gemini gemini-3.5-flash-lite HTTP 429"):
                 swarm.leader("brief")
             send.assert_called_once()
+
+    def test_transient_service_error(self):
+        error = swarm.urllib.error.HTTPError("url", 503, "busy", {}, None)
+        body = b'{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}'
+        with patch.dict("os.environ", GEMINI_API_KEY="fake", GEMINI_MODEL="gemini-3.5-flash-lite"), \
+                patch("urllib.request.urlopen", side_effect=[error, io.BytesIO(body)]), \
+                patch("time.sleep") as wait:
+            self.assertEqual(swarm.leader("brief"), "ok")
+            wait.assert_called_once_with(2)
+
+    def test_resume_planning(self):
+        with patch("swarm.commander", return_value='{"teams":["a","b"]}') as codex, \
+                patch("swarm.leader", side_effect=['{"tasks":["one"]}', ValueError("busy"),
+                                                  '{"tasks":["two"]}']) as lead:
+            with self.assertRaises(ValueError):
+                swarm.plan(self.db, "goal", "abc")
+            mid = swarm.plan(self.db, "goal", "abc")
+            codex.assert_called_once()
+            self.assertEqual(lead.call_count, 3)
+            self.assertEqual(len(swarm.memory(self.db, mid)["tasks"]), 2)
+            self.assertIsNone(self.db.execute("SELECT * FROM drafts").fetchone())

@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -41,14 +42,23 @@ def leader(prompt):
             "generationConfig": {"responseMimeType": "application/json"}}
     request = urllib.request.Request(url, json.dumps(body).encode(),
                                      {"x-goog-api-key": key, "Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(request, timeout=120) as response:
-            parts = json.load(response)["candidates"][0]["content"]["parts"]
-    except urllib.error.HTTPError as exc:
-        if exc.code != 429:
-            raise ValueError(f"Gemini {model} HTTP {exc.code}. Check key and model access.") from exc
-        raise ValueError(f"Gemini {model} HTTP 429 during planning. Check project quota "
-                         "in AI Studio. No workers started. No automatic retry.") from exc
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                parts = json.load(response)["candidates"][0]["content"]["parts"]
+            break
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code == 429:
+                raise ValueError(f"Gemini {model} HTTP 429. Check AI Studio quota.") from exc
+            if exc.code not in (500, 502, 503, 504):
+                raise ValueError(f"Gemini {model} HTTP {exc.code} during planning.") from exc
+            if attempt == 3:
+                raise ValueError(f"Gemini {model} HTTP {exc.code} after four attempts. "
+                                 "Retry the same goal later to reuse saved planning progress.") from exc
+            delay = 2 ** (attempt + 1)
+            print(f"Gemini HTTP {exc.code}. Retrying in {delay}s.", flush=True)
+            time.sleep(delay)
     return "".join(p.get("text", "") for p in parts if not p.get("thought"))
 
 
@@ -75,19 +85,35 @@ def initialize(db):
 def plan(db, goal, base):
     if not goal.strip():
         raise ValueError("Give a specific goal.")
-    raw = commander('Inspect this project. Divide the goal into 1-3 ordered workstreams. '
-                    'Include file paths and interface contracts. Return only JSON '
-                    '{"teams":["brief"]}. Never include secrets. Goal: ' + goal)
-    teams = parse(raw, "teams", 3)
-    rows = []
+    db.execute("CREATE TABLE IF NOT EXISTS drafts(goal TEXT, base TEXT, teams TEXT, "
+               "rows_json TEXT, PRIMARY KEY(goal,base))")
+    draft = db.execute("SELECT teams,rows_json FROM drafts WHERE goal=? AND base=?",
+                       (goal, base)).fetchone()
+    if draft:
+        teams, rows = map(json.loads, draft)
+        print("Reusing saved planning progress.", flush=True)
+    else:
+        raw = commander('Inspect this project. Divide the goal into 1-3 ordered workstreams. '
+                        'Include file paths and interface contracts. Return only JSON '
+                        '{"teams":["brief"]}. Never include secrets. Goal: ' + goal)
+        teams = parse(raw, "teams", 3)
+        rows = []
+        with db:
+            db.execute("INSERT INTO drafts VALUES(?,?,?,?)", (goal, base, json.dumps(teams), "[]"))
     for i, brief in enumerate(teams, 1):
+        if any(row[0] == i for row in rows):
+            continue
         context = dict(goal=goal, teams=teams, your_team=i, prior_assignments=rows)
         raw = leader('Lead the numbered team (1-based). For your team only create 1-3 '
                      'ordered development assignments with tests. Each assignment MUST start with a comma-separated list of 1-5 editable project-relative file paths followed by | then instructions. Example: src/app.py,tests/test_app.py | Add search. Keep teams independent with disjoint files. Avoid duplicate '
                      'work. Return only JSON {"tasks":["file.py | assignment"]}. Context: ' +
                      json.dumps(context))
         rows.extend((i, brief, task) for task in parse(raw, "tasks", 3))
+        with db:
+            db.execute("UPDATE drafts SET rows_json=? WHERE goal=? AND base=?",
+                       (json.dumps(rows), goal, base))
     with db:
+        db.execute("DELETE FROM drafts WHERE goal=? AND base=?", (goal, base))
         mid = db.execute("INSERT INTO missions(goal,base) VALUES(?,?)", (goal, base)).lastrowid
         db.executemany("INSERT INTO tasks(mission,team,brief,assignment) VALUES(?,?,?,?)",
                        [(mid, *row) for row in rows])
