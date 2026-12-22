@@ -79,3 +79,26 @@ class Integration(unittest.TestCase):
             workers.edit(Path.cwd(), ["example.py"], "test", workers.routes(self.args)[0])
         self.assertFalse(Path("other").exists())
         self.assertTrue(Path("example.py").exists())
+
+    def test_free_retry(self):
+        import io
+        import json
+        def send(req, **kwargs):
+            body = json.loads(req.data)
+            self.assertEqual(body["model"], "openrouter/free")
+            files = json.loads(body["messages"][1]["content"])["files"]
+            edits = json.dumps({name: "x=1" for name in files})
+            return io.BytesIO(json.dumps({"choices":[{"message":{"content":edits}}]}).encode())
+        with patch("workers.edit", side_effect=workers.AdapterError("no edits")), \
+                patch("urllib.request.urlopen", side_effect=send):
+            workers.execute(self.db, self.args, swarm)
+        self.assertEqual(Path("a.py").read_text(), "x=1")
+
+    def test_diagnostics_and_scope(self):
+        import io
+        proc = SimpleNamespace(stdout=b"secret", stderr=b"rate limit", returncode=1)
+        self.assertEqual(str(workers.aider_failure(proc)), "Aider reported rate limit")
+        response = io.BytesIO(b'{"choices":[{"message":{"content":"{\\"other\\":\\"bad\\"}"}}]}')
+        with patch("urllib.request.urlopen", return_value=response), self.assertRaisesRegex(ValueError, "scope"):
+            workers.direct_edit(Path.cwd(), ["a.py"], "test", workers.routes(self.args)[0])
+        self.assertFalse(Path("other").exists())
