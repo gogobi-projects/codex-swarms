@@ -38,6 +38,57 @@ class Integration(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
 
+    def test_local_node_suite(self):
+        Path("tests").mkdir()
+        path = Path("tests/test_app.js")
+        for code, expected in [("", "no passing"), ("test.skip('skip',()=>{})","no passing"),
+                               ("test('draft lost',()=>{throw Error('not for prompt')})","draft lost")]:
+            path.write_text("const test=require('node:test');" + code)
+            with self.assertRaisesRegex(ValueError, expected) as err:
+                workers.verify_local(Path.cwd(), "node")
+            self.assertNotIn("not for prompt", str(err.exception))
+        path.write_text("require('node:test')('draft kept',()=>{})")
+        self.assertEqual(workers.verify_local(Path.cwd(), "node"), "node: 1/1 passed")
+
+    def test_local_python_suite(self):
+        Path("tests").mkdir()
+        path = Path("tests/test_example.py")
+        path.write_text("import unittest\nclass T(unittest.TestCase):\n def test_x(self): self.fail()")
+        with self.assertRaisesRegex(ValueError, "test_x"):
+            workers.verify_local(Path.cwd(), "python")
+        path.write_text(path.read_text().replace("self.fail()", "pass"))
+        self.assertEqual(workers.verify_local(Path.cwd(), "python"), "python: 1/1 passed")
+
+    def test_new_test_in_snapshot_before_review(self):
+        import subprocess
+        real = subprocess.run
+        calls = []
+        def run(cmd, **kwargs):
+            if cmd[0] != "docker":
+                return real(cmd, **kwargs)
+            self.assertIn("--network=none", cmd)
+            root = Path(cmd[cmd.index("-v")+1].removesuffix(":/src:ro"))
+            self.assertTrue((root / "tests/test_new.js").is_file())
+            self.assertFalse((root / "private.txt").exists())
+            calls.append("suite")
+            return real(cmd[cmd.index("node"):], cwd=root, capture_output=True)
+        def edit(root, paths, prompt, route):
+            (root / "tests").mkdir(exist_ok=True)
+            (root / "private.txt").write_text("untracked")
+            (root / paths[0]).write_text("require('node:test')('keeps history',()=>{throw Error('x')})")
+            if calls:
+                self.assertIn("keeps history", prompt)
+        self.args.test = "node"
+        job = dict(id=8,assignment="tests/test_new.js | test history",brief="test")
+        with patch("workers.subprocess.run",side_effect=run), patch("workers.edit",side_effect=edit), patch(
+                "quality.inspect_patch") as review:
+            outcome = workers.reviewed_worker("HEAD",dict(goal="demo",tasks=[]),job,self.args,swarm)
+        self.assertIsInstance(outcome, ValueError)
+        self.assertIn("keeps history", str(outcome))
+        self.assertEqual(calls, ["suite","suite"])
+        review.assert_not_called()
+        self.assertEqual(swarm.git("status","--porcelain"),"")
+
     def test_noop_goes_to_verification_once(self):
         Path("a.py").write_text("x=1")
         swarm.git("add", "a.py")

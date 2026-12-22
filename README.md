@@ -1,8 +1,24 @@
-# Codex Swarms v0.4.6
+# Codex Swarms v0.5.0
 
 Give a clean Git project a goal. Codex proposes up to three teams. One Gemini request per team creates up to three tasks each. Aider edits files using cloud models. The scheduler checks the results, commits them to a local swarm branch and records progress in SQLite. No automatic push or merge.
 
 Independent workers can start Gemini review as soon as each patch is ready, up to --jobs concurrent calls. Commits remain serialized. A reassigned task discards its stale result. Use --jobs 1 to reduce request bursts. CSS reviews include the pre-edit stylesheet for assigned files up to 12,000 characters so the reviewer can see shared selectors.
+
+## Verify without model calls
+
+From a project folder that you trust, run one of these PowerShell commands. No Git repository or Gemini credentials are required for local verification.
+
+```powershell
+$swarm = "$HOME\Documents\codex-swarms\swarm.py"
+python $swarm verify --test node --trusted-local
+python $swarm verify --test python --trusted-local
+```
+
+Choose the suite that matches the project. Local mode runs project code directly with your user permissions and may modify files or use the network. Only use it with reviewed code. Use Node 22 or newer for the built-in test runner, or Python unittest discovery under tests/. Install any trusted project dependencies separately. Node discovery also includes tests/test_*.js, .cjs and .mjs. Use descriptive test names distinct from file paths.
+
+For untrusted code, omit --trusted-local. This requires a Git working tree, Docker and a pre-pulled node:22-slim or python:3.12-slim image. The snapshot contains tracked files, including their current edits. Stage new tests with Git first. Standalone verification does not change mission status.
+
+For automated runs, add --test node or --test python on every run and resume to use Docker checks before patch review, during integration and before final review. The default remains syntax checks. Worker changes are staged in their temporary checkout before creating the snapshot, so newly created files are included. Empty and all-skipped suites fail. Passing counts reach reviewers. Up to three shortened failed test names reach retries, so keep secrets out of test names. Failed checks can trigger further worker and recovery requests. Suite mode assumes the full suite can pass after each task. Choose independent assignments accordingly.
 
 ## Review context
 

@@ -190,6 +190,10 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("plan").add_argument("goal")
     commands.add_parser("list")
+    verify = commands.add_parser("verify", help="Run a test suite without planning or model calls")
+    verify.add_argument("--test", choices=("node", "python"), required=True)
+    verify.add_argument("--trusted-local", action="store_true",
+                        help="Run trusted code directly in this directory without Docker")
     for name in ("status", "next", "report", "review"):
         sub = commands.add_parser(name)
         sub.add_argument("mission", type=int)
@@ -213,6 +217,16 @@ def main():
         sub.add_argument("--review", action="store_true", help="Compatibility flag. Review is mandatory.")
         sub.add_argument("--rounds", type=int, choices=(0, 1, 2), default=1)
     args = parser.parse_args()
+    if args.action == "verify":
+        import workers
+        if args.trusted_local:
+            print(workers.verify_local(Path.cwd(), args.test))
+        else:
+            root = Path(git("rev-parse", "--show-toplevel"))
+            if not shutil.which("docker"):
+                raise ValueError("Docker required for isolated verification. See README.md.")
+            print(workers.check(root, [], args.test))
+        return
     os.chdir(git("rev-parse", "--show-toplevel"))
     db = sqlite3.connect(Path(git("rev-parse", "--absolute-git-dir")) / "swarms.sqlite")
     db.row_factory = sqlite3.Row

@@ -76,6 +76,77 @@ def read(root, name):
     return raw
 
 
+def suite_command(root, suite):
+    if suite == "python":
+        return ["python", "-B", "-m", "unittest", "discover", "-s", "tests"]
+    if suite != "node":
+        raise ValueError("Unknown suite")
+    # Node's built-in discovery can miss tests/test_app.js. Use explicit paths
+    # when Python-style test_ names exist, retaining standard JS test names.
+    files = []
+    extra = False
+    for path in root.rglob("*"):
+        rel = path.relative_to(root)
+        if set(rel.parts) & {".git", "node_modules"} or path.suffix not in (".js", ".cjs", ".mjs"):
+            continue
+        standard = ("test" in rel.parts[:-1] or path.stem == "test" or
+                    path.stem.startswith("test-") or path.stem.endswith((".test", "-test", "_test")))
+        additional = "tests" in rel.parts[:-1] and path.stem.startswith("test_")
+        if (standard or additional) and path.is_file():
+            files.append("./" + rel.as_posix())
+            extra |= additional and not standard
+    return ["node", "--test", "--test-reporter=tap"] + (sorted(files) if extra else [])
+
+
+def suite_result(proc, suite, root):
+    log = (proc.stdout + b"\n" + proc.stderr).decode(errors="replace")
+    def count(pattern):
+        hits = re.findall(pattern, log, re.M)
+        return int(hits[-1]) if hits else 0
+    if suite == "node":
+        total = count(r"^# tests (\d+)")
+        passed = count(r"^# pass (\d+)")
+        # Node counts a file with no test cases as a passing file-level subtest.
+        cases = re.findall(r"^ok [0-9]+ - (.+)$", log, re.M)
+        files = {p.relative_to(root).as_posix() for p in root.rglob("*.js")}
+        files.update(p.relative_to(root).as_posix() for ext in ("*.mjs", "*.cjs") for p in root.rglob(ext))
+        file_only = sum(title.strip().replace(chr(92), "/").removeprefix("./") in files
+                        for title in cases)
+        passed -= file_only
+        total -= file_only
+        failed = re.findall(r"^\s*not ok \d+ - ([^\r\n]+)", log, re.M)
+        bad = count(r"^# fail (\d+)") or count(r"^# cancelled (\d+)")
+    else:
+        total = count(r"^Ran (\d+) tests? in ")
+        skipped = count(r"^OK \(.*?skipped=(\d+)")
+        passed = total - skipped
+        failed = re.findall(r"^(?:FAIL|ERROR): ([^\r\n]+)", log, re.M)
+        bad = not re.search(r"^OK(?:\s*\(.*\))?\s*$", log, re.M)
+    if proc.returncode or bad or not total or passed <= 0:
+        # Never put the full log, tracebacks or assertion values into prompts.
+        labels = [re.sub(r"[^\w .:/()-]", "?", label)[:100] for label in failed[:3]]
+        if proc.returncode in (124, 125, 126, 127):
+            detail = f"test runner timeout or infrastructure error (exit {proc.returncode})"
+        elif labels:
+            detail = (f"{passed}/{total} passed. " if suite == "node" and total else "") + ", ".join(labels)
+        elif proc.returncode:
+            detail = f"runner exited {proc.returncode}. Check dependencies and suite configuration"
+        else:
+            detail = "no passing tests or incomplete results"
+        raise ValueError(f"Test failure: {suite}: {detail}")
+    return f"{suite}: {passed}/{total} passed"
+
+
+def verify_local(root, suite):
+    # Explicit CLI opt-in for trusted projects only. Never called by the scheduler.
+    cmd = suite_command(root, suite)
+    if suite == "python":
+        import sys
+        cmd[0] = sys.executable
+    result = subprocess.run(cmd, cwd=root, env=env(), capture_output=True, timeout=60)
+    return suite_result(result, suite, root)
+
+
 def check(root, names, suite):
     for name in names:
         raw = read(root, name)
@@ -92,9 +163,8 @@ def check(root, names, suite):
                 detail = next((s for s in diagnostic.splitlines() if "SyntaxError" in s), "")
                 raise ValueError(f"Invalid JavaScript {diagnostic.splitlines()[0] if diagnostic else name} {detail}")
     if suite == "syntax":
-        return
-    image, cmd = (("python:3.12-slim", ["python", "-B", "-m", "unittest", "discover", "-s", "tests"])
-                  if suite == "python" else ("node:22-slim", ["node", "--test"]))
+        return "syntax"
+    image = "python:3.12-slim" if suite == "python" else "node:22-slim"
     # Only mount a copy of tracked files. Exclude Git metadata and ignored secrets.
     with tempfile.TemporaryDirectory() as tmp:
         snapshot = Path(tmp).resolve()
@@ -109,14 +179,13 @@ def check(root, names, suite):
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, dest)
         snapshot.chmod(0o755)
+        cmd = suite_command(snapshot, suite)
         proc = subprocess.run(["docker", "run", "--rm", "--pull=never", "--network=none",
                            "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
                            "--memory=512m", "--cpus=1", "--pids-limit=80", "--user=65534",
                            "--tmpfs=/tmp:size=64m", "-v", f"{snapshot}:/src:ro", "-w", "/src",
                            image, "timeout", "60", *cmd], env=env(), capture_output=True, timeout=90)
-    log = (proc.stdout + proc.stderr).decode(errors="replace")
-    if proc.returncode or re.search(r"Ran 0 tests|# tests 0\b", log):
-        raise ValueError("Test failure: " + log[-700:])
+        return suite_result(proc, suite, snapshot)
 
 
 class AdapterError(ValueError):
@@ -368,12 +437,13 @@ def generate(base, state, task, args):
                         direct_edit(root, paths, prompt, route, numbered=True)
                     else:
                         adapter(root, paths, prompt, route)
-                    check(root, paths, args.test)
+                    # Stage inside this disposable worktree so new files are in the snapshot.
                     command(root, "add", "--", *paths)
+                    evidence = check(root, paths, args.test)
                     patch = command(root, "diff", "--cached", "--binary", "--no-ext-diff")
                     if not patch:
                         raise ValueError("No diff")
-                    note = f"{'direct_edit' if direct else 'Aider'} {route[0]} attempt {attempt+1}, {args.test} checks: " + ", ".join(paths)
+                    note = f"{'direct_edit' if direct else 'Aider'} {route[0]} attempt {attempt+1}, {evidence} checks: " + ", ".join(paths)
                     # Only retain assigned source in the in-memory job. The worktree
                     # is removed before review and the main checkout still has old code.
                     if "_review_files" in task:
@@ -393,7 +463,6 @@ def generate(base, state, task, args):
                     numbered = isinstance(error, PatchMismatch) or "output truncated" in str(error)
                     direct = direct or isinstance(error, (AdapterError, subprocess.TimeoutExpired)) and len(pool) == 1 and route[1] == "OPENROUTER_API_KEY"
                     reason = ("worker timeout" if isinstance(error, subprocess.TimeoutExpired)
-                              else "test suite failed" if str(error).startswith("Test failure:")
                               else str(error).splitlines()[0][:200])
                     print(f"Task {task['id']} attempt {attempt+1}: {reason}", flush=True)
                     truncations += int("output truncated" in reason)
@@ -491,9 +560,9 @@ def execute(db, args, api):
     while True:
         head = integrate(db, args, api, state, root, mid, head)
         state = api.memory(db, mid)
-        check(root, [], args.test)
+        evidence = check(root, [], args.test)
         with metrics.measure("Integrated review including browser and Codex"):
-            approved, feedback = quality.final(api, state, args.test)
+            approved, feedback = quality.final(api, state, evidence)
         if (api.git("rev-parse", "HEAD") != head or api.git("status", "--porcelain") or
                 api.git("branch", "--show-current") != db.execute(
                     "SELECT branch FROM runs WHERE id=?", (mid,)).fetchone()[0]):
