@@ -152,3 +152,26 @@ class Integration(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "exhausted"):
             workers.execute(self.db, self.args, swarm)
         self.assertTrue(swarm.memory(self.db, 1)["verdict"].startswith("REJECTED "))
+
+    def test_numbered_retry(self):
+        Path("index.html").write_bytes(b"<input>\r\n<input>\r\n")
+        swarm.git("add", "index.html")
+        swarm.git("commit", "-m", "fixture")
+        task = dict(id=5, assignment="index.html | label second", brief="label")
+        replies = [{"index.html":[["<input>", "bad"]]},
+                   {"index.html":[[2,2,"<label>Amount</label>\n<input>"]]}]
+        with patch.dict(os.environ, SWARM_DIRECT="1"), \
+                patch("workers.request_file", side_effect=replies) as send:
+            patch_bytes, note = workers.worker(swarm.git("rev-parse","HEAD"),
+                dict(tasks=[], goal="test"), task, self.args)
+        self.assertTrue(send.call_args.kwargs["numbered"])
+        self.assertIn(b"+<label>Amount</label>", patch_bytes)
+        self.assertIn("attempt 2", note)
+        self.assertNotIn("bad", Path("index.html").read_text())
+
+    def test_numbered_ranges(self):
+        self.assertEqual(workers.numbered_edit("a\r\nb\r\nc", [[3,3,"z"],[1,1,"x\ny"]]),
+                         "x\r\ny\r\nb\r\nz")
+        for changes in ([[0,1,"x"]], [[2,3,"x"]], [[1,2,"x"],[2,2,"y"]], [[True,1,"x"]]):
+            with self.assertRaises(ValueError):
+                workers.numbered_edit("a\nb", changes)
