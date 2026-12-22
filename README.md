@@ -1,8 +1,16 @@
-# Codex Swarms v0.6.0
+# Codex Swarms v0.6.1
 
 Give a clean Git project a goal. Codex proposes up to three teams. One Gemini request per team creates up to three tasks each. Aider edits files using cloud models. The scheduler checks the results, commits them to a local swarm branch and records progress in SQLite. No automatic push or merge.
 
 Independent workers can start Gemini review as soon as each patch is ready, up to --jobs concurrent calls. Commits remain serialized. A reassigned task discards its stale result. Use --jobs 1 to reduce request bursts. CSS reviews include the pre-edit stylesheet for assigned files up to 12,000 characters so the reviewer can see shared selectors.
+
+## Resuming interrupted work
+
+Enter the existing project directory, then run `python $swarm status 1` and `python $swarm resume 1 --jobs 2 --rounds 2` with your chosen worker settings. Each resume starts a fresh budget. Use `$env:SWARM_DIRECT = "1"` for OpenRouter free workers or add --fast for Gemini Flash-Lite edits. The benchmark launcher always starts a new project.
+
+Independent teams can now retry or start their next assignment while other teams are still working. Direct OpenRouter edits request minimal reasoning where supported. New HTML files with an initial !DOCTYPE html> have the missing opening bracket restored before review.
+
+When a model budget expires, the controller can save checked but unintegrated candidate files in the local Git metadata database. Only candidates for the same commit and assignment are reused. They still go through checks and review. Status lists saved candidate task IDs. Treat the database as private source code. This does not recover edits discarded by older releases or protect against forced termination.
 
 ## Match Point benchmark
 
@@ -52,7 +60,7 @@ For automated runs, add --test node or --test python on every run and resume to 
 
 ## Review context
 
-Gemini receives the diff plus complete proposed source for assigned JavaScript, TypeScript and Python files that fit a shared 16,000-character budget per task. Larger files retain diff-based review. This can increase Gemini input usage and sends unchanged lines from those files to Google. Keep secrets out of assigned files. The context stays in memory for review, including partial review, and is not written to mission history.
+Gemini receives the diff plus complete proposed source for assigned JavaScript, TypeScript and Python files that fit a shared 16,000-character budget per task. Larger files retain diff-based review. This can increase Gemini input usage and sends unchanged lines from those files to Google. Keep secrets out of assigned files. Review context stays in memory. Interrupted candidates may be stored separately as described above.
 
 ## Revision planning and team evidence
 

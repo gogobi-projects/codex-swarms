@@ -279,6 +279,10 @@ def main():
         import recovery
         state = memory(db, args.mission)
         state["recovery"] = recovery.history(db, args.mission)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_reviews'").fetchone():
+            state["saved_candidates"] = [r[0] for r in db.execute(
+                "SELECT task FROM pending_reviews JOIN tasks ON task=tasks.id WHERE mission=?",
+                (args.mission,))]
         print(json.dumps(state, indent=2, ensure_ascii=False))
     elif args.action == "next":
         print(handoff(memory(db, args.mission)))
@@ -292,5 +296,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (metrics.LimitReached, ValueError, OSError, KeyError, IndexError, sqlite3.Error, subprocess.SubprocessError) as exc:
+    except metrics.LimitReached as exc:
+        sys.exit(f"Swarm paused: {exc} Run status to inspect saved work.")
+    except (ValueError, OSError, KeyError, IndexError, sqlite3.Error, subprocess.SubprocessError) as exc:
         sys.exit(f"Swarm failed: {exc}")

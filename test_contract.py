@@ -53,6 +53,7 @@ class ContractTests(unittest.TestCase):
                 return_value=io.BytesIO(json.dumps(response).encode())) as send:
             workers.request_file("a.js", {"a.js":""}, "edit", ("openrouter/openrouter/free","OPENROUTER_API_KEY"))
             self.assertEqual(json.loads(send.call_args.args[0].data)["max_tokens"], 300)
+            self.assertEqual(json.loads(send.call_args.args[0].data)["reasoning"]["effort"], "minimal")
             self.assertEqual(metrics.budget.remaining,280)
 
     def test_bad_contract_and_ownership(self):

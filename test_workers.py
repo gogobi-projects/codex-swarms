@@ -162,6 +162,53 @@ class Integration(unittest.TestCase):
                                                       job, self.args, swarm)
             self.assertTrue(decision[0])
 
+    def test_slow_team_does_not_block_retry_or_followup(self):
+        import threading
+        followup = threading.Event()
+        attempts = []
+        def edit(root, paths, prompt, route):
+            if paths == ["b.py"]:
+                self.assertTrue(followup.wait(8), "Independent follow-up was blocked")
+            elif paths == ["style.css"]:
+                self.assertTrue((root/"a.py").exists(), "Follow-up ran before prerequisite")
+                followup.set()
+            else:
+                attempts.append(1)
+            (root/paths[0]).write_text("x=1")
+        def review(api, state, task, diff, note):
+            if task["id"] == 1 and len(attempts) == 1:
+                return False, "retry"
+            return True, "ok"
+        with patch("workers.edit", side_effect=edit), patch("quality.inspect_patch",side_effect=review), patch(
+                "swarm.leader", side_effect=['{"tasks":["a.py | a","style.css | style"]}',
+                                             '{"tasks":["b.py | b"]}']):
+            workers.execute(self.db, self.args, swarm)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(swarm.git("rev-list","--count","main..HEAD"),"3")
+
+    def test_review_deadline_restores_candidate(self):
+        self.args.jobs = 1
+        with patch("workers.edit",side_effect=lambda r,p,*a: (r/p[0]).write_text("x=1")), patch(
+                "quality.inspect_patch",side_effect=[(True,"ok"),workers.metrics.LimitReached("expired")]),                 self.assertRaises(workers.metrics.LimitReached):
+            workers.execute(self.db,self.args,swarm)
+        self.assertTrue(Path("a.py").exists())
+        self.assertFalse(Path("b.py").exists())
+        self.assertEqual(swarm.git("status","--porcelain"),"")
+        self.assertEqual(self.db.execute("SELECT task FROM pending_reviews").fetchone()[0],2)
+        self.args.action, self.args.mission = "resume",1
+        with patch("workers.edit",side_effect=AssertionError("generated twice")), patch(
+                "quality.inspect_patch",return_value=(True,"ok")) as review:
+            workers.execute(self.db,self.args,swarm)
+        review.assert_called_once()
+        self.assertEqual(Path("b.py").read_text(),"x=1")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM pending_reviews").fetchone()[0],0)
+
+    def test_first_line_doctype(self):
+        route = ("openrouter/openrouter/free","OPENROUTER_API_KEY")
+        with patch("workers.request_file",return_value={"index.html":"!DOCTYPE html>\n<p>test</p>"}):
+            workers.direct_edit(Path.cwd(),["index.html"],"new",route)
+        self.assertEqual(Path("index.html").read_text(),"<!DOCTYPE html>\n<p>test</p>")
+
     def test_parallel_reviews(self):
         import threading
         rendezvous = threading.Barrier(2, timeout=4)
