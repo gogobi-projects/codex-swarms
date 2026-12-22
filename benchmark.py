@@ -44,6 +44,7 @@ SPEC = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fast", action="store_true", help="Use Flash-Lite instead of OpenRouter for edits")
+    parser.add_argument("--flash-retry", action="store_true", help="Allow Flash-Lite on second attempts")
     parser.add_argument("--parent", type=Path, default=Path.home()/"Documents")
     args = parser.parse_args()
     env = os.environ.copy()
@@ -75,6 +76,10 @@ def main():
            "--max-output-tokens", "48000", "--max-calls", "24", "--max-seconds", "300"]
     if args.fast:
         cmd.append("--fast")
+    else:
+        cmd.append("--adaptive")
+        if args.flash_retry:
+            cmd.append("--flash-retry")
     raise SystemExit(subprocess.run(cmd, cwd=folder, env=env).returncode)
 
 

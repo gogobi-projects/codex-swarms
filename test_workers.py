@@ -32,6 +32,7 @@ class Integration(unittest.TestCase):
                      patch("quality.inspect_patch", return_value=(True, "verified")),
                      patch("quality.final", return_value=(True, "verified")),
                      patch("workers.urllib.request.urlopen", side_effect=AssertionError("Unexpected network request")),
+                     patch("routing.fetch", side_effect=AssertionError("Unexpected direct request")),
                      patch("workers.shutil.which", return_value="aider"),
                      patch("swarm.commander", return_value=fixture()),
                      patch("swarm.leader", side_effect=['{"tasks":["a.py | library"]}',
@@ -280,7 +281,7 @@ class Integration(unittest.TestCase):
             edits = json.dumps({name: "x=1" for name in files})
             return io.BytesIO(json.dumps({"choices":[{"message":{"content":edits}}]}).encode())
         with patch("workers.edit", side_effect=workers.AdapterError("no edits")), \
-                patch("urllib.request.urlopen", side_effect=send):
+                patch("routing.fetch", side_effect=send):
             workers.execute(self.db, self.args, swarm)
         self.assertEqual(Path("a.py").read_text(), "x=1")
 
@@ -289,7 +290,7 @@ class Integration(unittest.TestCase):
         proc = SimpleNamespace(stdout=b"secret", stderr=b"rate limit", returncode=1)
         self.assertEqual(str(workers.aider_failure(proc)), "Aider reported rate limit")
         response = io.BytesIO(b'{"choices":[{"message":{"content":"{\\"other\\":\\"bad\\"}"}}]}')
-        with patch("urllib.request.urlopen", return_value=response), self.assertRaisesRegex(ValueError, "scope"):
+        with patch("routing.fetch", return_value=response), self.assertRaisesRegex(ValueError, "scope"):
             workers.direct_edit(Path.cwd(), ["a.py"], "test", workers.routes(self.args)[0])
         self.assertFalse(Path("other").exists())
 
@@ -477,6 +478,23 @@ class Integration(unittest.TestCase):
         self.assertEqual(len(recovery.failures(self.db, second)), 6)
         self.assertFalse(recovery.eligible(self.db, state, set()))
 
+    def test_adaptive_worker_reassigns_without_flash(self):
+        import routing
+        models = ["sample/slow:free","sample/fast:free", routing.FREE]
+        with tempfile.TemporaryDirectory() as tmp:
+            history = Path(tmp)/"stats.sqlite"
+            self.args._router = routing.Pool(models,history)
+            task = dict(id=8,assignment="sample.py | implement",brief="code")
+            with patch.dict(os.environ, SWARM_DIRECT="1"), patch(
+                    "workers.request_file",side_effect=[routing.Deadline("timeout"),{"sample.py":"x=1"}]) as send:
+                diff, note, verdict = workers.reviewed_worker(swarm.git("rev-parse","HEAD"),
+                    dict(tasks=[],goal="demo"), task, self.args, swarm)
+            self.assertTrue(verdict[0])
+            self.assertIn(b"+x=1",diff)
+            self.assertEqual([c.args[3][0] for c in send.call_args_list],
+                             ["openrouter/"+name for name in models[:2]])
+            self.assertEqual(routing.Pool(models,history).pick(".py"),models[1])
+
     def test_flash_retry_existing_file(self):
         import io
         Path("index.html").write_text("<input>")
@@ -485,7 +503,7 @@ class Integration(unittest.TestCase):
         task = dict(id=5, assignment="index.html | label", brief="label")
         self.args.flash_retry = True
         with patch.dict(os.environ, SWARM_DIRECT="1", GEMINI_MODEL="gemini-3.5-flash-lite"), \
-                patch("urllib.request.urlopen", return_value=io.BytesIO(
+                patch("routing.fetch", return_value=io.BytesIO(
                     b'{"choices":[{"finish_reason":"length"}]}')) as router, \
                 patch("swarm.leader", return_value='{"index.html":[[1,1,"<label>Amount<input></label>"]]}') as flash:
             diff, note = workers.worker(swarm.git("rev-parse","HEAD"), dict(tasks=[],goal="demo"),

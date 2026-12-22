@@ -13,6 +13,7 @@ import urllib.error
 import urllib.request
 import swarm_metrics as metrics
 import acceptance
+import routing
 
 
 def run(args, prompt=None):
@@ -34,7 +35,7 @@ def commander(prompt, images=()):
     args = [exe, "exec", "--sandbox", "read-only"]
     for image in images:
         args.extend(["--image", str(image)])
-    with metrics.reservation(0), metrics.measure("Codex CLI"):
+    with metrics.reservation(0), metrics.measure("Codex CLI"), routing.progress("Codex"):
         return run([*args, "-"], prompt)
 
 
@@ -58,7 +59,9 @@ def leader(prompt, *, review=False, stage="Gemini leader"):
                 body["generationConfig"]["maxOutputTokens"] = ticket["cap"]
                 request = urllib.request.Request(url, json.dumps(body).encode(),
                     {"x-goog-api-key":key, "Content-Type":"application/json"})
-                with urllib.request.urlopen(request, timeout=metrics.timeout(120)) as response:
+                transport = (routing.fetch(request) if stage == "Flash worker" else
+                             urllib.request.urlopen(request, timeout=metrics.timeout(120)))
+                with transport as response:
                     result = json.load(response)
                 row["model"] = model
                 metrics.gemini(row, result)
@@ -79,7 +82,13 @@ def leader(prompt, *, review=False, stage="Gemini leader"):
                                  "Retry the same goal later to reuse saved planning progress.") from exc
             delay = 2 ** (attempt + 1)
             print(f"Gemini HTTP {exc.code}. Retrying in {delay}s.", flush=True)
+            if stage == "Flash worker" and delay >= routing.remaining():
+                raise routing.Deadline("Worker deadline reached before retry") from None
             time.sleep(metrics.timeout(delay))
+        except OSError:
+            if stage == "Flash worker":
+                raise ValueError("Flash worker connection failed") from None
+            raise
     return "".join(p.get("text", "") for p in parts if not p.get("thought"))
 
 
@@ -248,6 +257,8 @@ def main():
         sub.add_argument("--max-calls", type=int, default=30)
         sub.add_argument("--jobs", choices=(1, 2, 3), default=2, type=int)
         sub.add_argument("--test", choices=("python", "node", "syntax"), default="syntax")
+        sub.add_argument("--adaptive", action="store_true",
+                         help="Select free OpenRouter models by local performance in direct mode")
         sub.add_argument("--fast", action="store_true",
                          help="Use Gemini Flash-Lite directly for edits, skipping Aider and OpenRouter")
         sub.add_argument("--flash-retry", action="store_true",
@@ -256,6 +267,8 @@ def main():
         sub.add_argument("--review", action="store_true", help="Compatibility flag. Review is mandatory.")
         sub.add_argument("--rounds", type=int, choices=(0, 1, 2), default=1)
     args = parser.parse_args()
+    if getattr(args, "adaptive", False):
+        os.environ["SWARM_DIRECT"] = "1"
     if args.action == "verify":
         import workers
         if args.trusted_local:
@@ -282,6 +295,7 @@ def main():
             with metrics.measure("Run total"):
                 workers.execute(db, args, sys.modules[__name__])
         finally:
+            metrics.summary()
             print(f"Budget used: {args.max_calls - metrics.budget.calls} calls, "
                   f"{args.max_output_tokens - metrics.budget.remaining} direct output tokens "
                   "including unreleased reservations.", flush=True)

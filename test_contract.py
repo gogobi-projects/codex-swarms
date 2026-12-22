@@ -50,11 +50,11 @@ class ContractTests(unittest.TestCase):
         response = {"choices":[{"message":{"content":'{"a.js":"ok"}'}}],
                     "usage":{"prompt_tokens":500,"total_tokens":520}}
         with patch.object(metrics,"budget",metrics.Budget(300,10,1)), patch.dict(os.environ,
-                OPENROUTER_API_KEY="fake"), patch("urllib.request.urlopen",
+                OPENROUTER_API_KEY="fake"), patch("routing.fetch",
                 return_value=io.BytesIO(json.dumps(response).encode())) as send:
             workers.request_file("a.js", {"a.js":""}, "edit", ("openrouter/openrouter/free","OPENROUTER_API_KEY"))
             self.assertEqual(json.loads(send.call_args.args[0].data)["max_tokens"], 300)
-            self.assertEqual(json.loads(send.call_args.args[0].data)["reasoning"]["effort"], "minimal")
+            self.assertEqual(json.loads(send.call_args.args[0].data)["reasoning"]["max_tokens"], 512)
             self.assertEqual(metrics.budget.remaining,280)
 
     def test_bad_contract_and_ownership(self):

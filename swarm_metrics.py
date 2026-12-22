@@ -10,6 +10,16 @@ _lock = threading.Lock()
 _path = None
 _run = None
 _local = threading.local()
+_counts = {}
+
+
+def summary():
+    free = _counts.get("OpenRouter worker", 0)
+    flash = _counts.get("Flash worker", 0)
+    share = f"{free/(free+flash):.1%}" if free+flash else "unknown"
+    print(f"Codex calls: {_counts.get('Codex CLI', 0)}. Reported direct worker output "
+          f"(excluding known reasoning): OpenRouter {free}, Flash {flash}, free share {share}. "
+          f"Unmeasured worker calls: {_counts.get('unknown', 0)}.", flush=True)
 
 
 @contextmanager
@@ -27,6 +37,7 @@ def track(job):
 def start(folder):
     global _run, _path
     _run = uuid.uuid4().hex[:10]
+    _counts.clear()
     _path = folder / "swarm-metrics.jsonl"
     print(f"Run {_run}. Timing log: {_path}", flush=True)
 
@@ -46,6 +57,15 @@ def measure(stage):
             _local.calls.append(dict(row))
         if _path is not None:
             with _lock:
+                if stage == "Codex CLI":
+                    _counts[stage] = _counts.get(stage, 0) + 1
+                if stage in ("OpenRouter worker", "Flash worker"):
+                    output = row.get("output")
+                    thoughts = (row.get("reasoning") or 0) if stage == "OpenRouter worker" else 0
+                    if type(output) is int and type(thoughts) is int and 0 <= thoughts <= output:
+                        _counts[stage] = _counts.get(stage, 0) + output - thoughts
+                    else:
+                        _counts["unknown"] = _counts.get("unknown", 0) + 1
                 try:
                     with _path.open("a", encoding="utf-8") as stream:
                         print(json.dumps(row), file=stream)

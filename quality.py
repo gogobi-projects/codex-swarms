@@ -496,7 +496,19 @@ def revisions(api, state, feedback):
         return [(state["id"], owners["app.js"]["team"], "Only fix storage handling. " + feedback[:1200],
                  "app.js | " + STORAGE_FIX)]
     styles = [name for name in owners if name.endswith(".css")]
-    if len(styles) == 1 and layout_only(feedback):
+    markup = [name for name in owners if name.endswith(".html")]
+    needs_markup = re.search(r"aria-labelledby|accessible markup|<output>|"
+                             r"\b(?:give|add|replace|change|update)\b.{0,45}"
+                             r"(?:heading|section|markup|html element|aria-|<h[1-6]>)", feedback, re.I)
+    needs_styles = re.search(r"\b(?:gap|margin|padding|spacing|breakpoint|font-size)\b", feedback, re.I)
+    if (len(styles) == len(markup) == 1 and needs_markup and needs_styles
+            and not re.search(r"\.js\b|javascript|\bstorage\b|\bexception\b|\bdata loss\b", feedback, re.I)):
+        print("Scheduling independent markup and style corrections together", flush=True)
+        return [(state["id"], owners[name]["team"], "Parallel UI revision. " + scope,
+                 name + " | " + scope + " Review for context: " + feedback[:1800])
+                for name, scope in [(styles[0], "Fix only reported CSS defects. Leave markup to the other task."),
+                                    (markup[0], "Fix only reported markup and accessibility defects. Preserve selectors. Leave styling to the other task.")]]
+    if len(styles) == 1 and not needs_markup and layout_only(feedback):
         name = styles[0]
         print("Routing layout feedback directly to", name, flush=True)
         detail = ("Fix the reported layout only. " + feedback[:1800])

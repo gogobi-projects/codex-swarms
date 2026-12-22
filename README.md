@@ -1,10 +1,22 @@
-# Codex Swarms v0.7.0
+# Codex Swarms v0.8.0
 
 Start with a clean Git project and a goal. Codex specifies the architecture, team responsibilities, file owners, shared interfaces, decisions and acceptance checks. For web interfaces it also defines the visual direction, colors, typography, layout and responsive behavior. Gemini divides each team's work into up to three assignments. The scheduler checks file coverage and ownership before dispatch, then checks and commits worker changes on a local swarm branch. No automatic push or merge.
 
 New missions keep the original plan in SQLite. Run `python $swarm status 1` to inspect the plan, assignments, recovery history and worker timings. Workers receive the shared interfaces, checks and their file responsibilities. UI files also get the design and layout rules. Existing missions retain their original contracts. A malformed plan or assignment list gets one correction attempt within budget.
 
 Independent workers can start Gemini review as soon as each patch is ready, up to --jobs concurrent calls. Commits remain serialized. A reassigned task discards its stale result. Use --jobs 1 to reduce request bursts. CSS reviews include the pre-edit stylesheet for assigned files up to 12,000 characters so the reviewer can see shared selectors.
+
+## Adaptive free workers
+
+The benchmark now enables adaptive routing by default. For other projects pass `--adaptive` to run or resume. This enables direct mode for that invocation. Repeat the flag on resume. The controller queries the public OpenRouter model catalog once per invocation, without sending project content or credentials. It selects text models with a `:free` ID, zero listed prompt and completion prices and at least 32K context. The fallback is `openrouter/free`. No paid OpenRouter route is selected.
+
+The scheduler favors low latency and Gemini-approved work by file extension. A failed model is deprioritized for the run. A second attempt chooses a different free route when available. The fallback router can select the same underlying model. Pass `--flash-retry` to allow Flash-Lite for second attempts instead, or `--fast` to use Flash-Lite for all edits. Both consume Gemini quota. The controller still uses Gemini for planning and review.
+
+Each direct edit attempt has 60 seconds for all its model requests combined. A separate Python process handles HTTP so a slow response can be stopped. The controller prints progress every ten seconds during direct edits, task reviews and Codex calls. The deadline excludes setup, local checks and review. A terminated client cannot guarantee remote cancellation. Unknown output usage retains its reservation. OpenRouter receives a 512-token reasoning request where supported and a total output cap of 4096 for edits or 6144 for new files.
+
+The most recent 500 model, extension, duration and outcome samples are shared locally in `$HOME/.codex-swarms/routing.sqlite`. Delete that file between runs to clear the history. The summary estimates free output share using reported direct worker tokens less known OpenRouter reasoning. It excludes planning, review and unmeasured requests. It cannot establish the fraction of accepted code or provider charges.
+
+Mixed spacing and accessibility corrections can run together when there is one HTML file and one stylesheet. Changes are still checked and committed individually.
 
 ## Resuming interrupted work
 
@@ -120,7 +132,7 @@ Completed v0.1 tasks stay committed. Resume evaluates their integrated result an
 
 ## Recover a truncated worker response
 
-Direct mode uses OpenRouter first. With --flash-retry the second attempt sends the task, assigned files and related excerpts to the configured Gemini Flash-Lite model. This consumes Gemini quota and may cost money on a billed project. It requires gemini-3.5-flash-lite or gemini-3.1-flash-lite. Without this flag the existing worker route stays in use. Two truncated responses pause that task instead of spending more requests on reassignment. On an unchanged response, Gemini can verify existing work against the assignment before a task closes without a commit. Final review still runs.
+Direct mode uses OpenRouter first. With --flash-retry the second attempt sends the task, assigned files and related excerpts to the configured Gemini Flash-Lite model. This consumes Gemini quota and may cost money on a billed project. It requires gemini-3.5-flash-lite or gemini-3.1-flash-lite. Without this flag direct retries stay on OpenRouter. Two truncated responses pause that task instead of spending more requests on reassignment. On an unchanged response, Gemini can verify existing work against the assignment before a task closes without a commit. Final review still runs.
 
 Related tasks sharing one recovery budget run serially. For an already exhausted mission, use --retry-blocked once to renew the affected budgets. Prior history remains visible.
 
