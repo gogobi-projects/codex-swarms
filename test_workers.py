@@ -245,3 +245,58 @@ class Integration(unittest.TestCase):
         tasks = swarm.memory(self.db, mid)["tasks"]
         self.assertEqual(len(tasks), 2)
         self.assertIn("correct row order", tasks[1]["assignment"])
+
+    def test_shared_last_retry(self):
+        import recovery
+        recovery.setup(self.db)
+        mid = swarm.plan(self.db, "demo", "base")
+        state = swarm.memory(self.db, mid)
+        first, second = state["tasks"]
+        with self.db:
+            self.db.execute("INSERT INTO families VALUES(?,?)", (second["id"], first["id"]))
+            for _ in range(5):
+                recovery.record(self.db, first, "failed", "test")
+        self.assertEqual(recovery.eligible(self.db, state, set()), [first])
+        for task in (first, second):
+            self.assertEqual(recovery.handle(self.db, swarm, state, task, "bad", b"", "")[0], "pause")
+        self.assertEqual(len(recovery.failures(self.db, second)), 6)
+        self.assertFalse(recovery.eligible(self.db, state, set()))
+
+    def test_flash_retry_existing_file(self):
+        import io
+        Path("index.html").write_text("<input>")
+        swarm.git("add", "index.html")
+        swarm.git("commit", "-m", "fixture")
+        task = dict(id=5, assignment="index.html | label", brief="label")
+        self.args.flash_retry = True
+        with patch.dict(os.environ, SWARM_DIRECT="1", GEMINI_MODEL="gemini-3.5-flash-lite"), \
+                patch("urllib.request.urlopen", return_value=io.BytesIO(
+                    b'{"choices":[{"finish_reason":"length"}]}')) as router, \
+                patch("swarm.leader", return_value='{"index.html":[[1,1,"<label>Amount<input></label>"]]}') as flash:
+            diff, note = workers.worker(swarm.git("rev-parse","HEAD"), dict(tasks=[],goal="demo"),
+                                        task, self.args)
+        router.assert_called_once()
+        flash.assert_called_once()
+        self.assertIn("gemini-flash-lite", note)
+        self.assertIn(b"+<label>Amount", diff)
+
+    def test_truncation_stops_before_replanning(self):
+        with patch.dict(os.environ, SWARM_DIRECT="1"), \
+                patch("workers.request_file", side_effect=ValueError("OpenRouter output truncated")) as send, \
+                patch("recovery.redirect") as redirect, self.assertRaisesRegex(ValueError, "paused"):
+            workers.execute(self.db, self.args, swarm)
+        self.assertEqual(send.call_count, 4)
+        redirect.assert_not_called()
+
+    def test_no_edit_requires_evidence(self):
+        for name in ("a.py","b.py"):
+            Path(name).write_text("x=1")
+        swarm.git("add", "a.py", "b.py")
+        swarm.git("commit", "-m", "fixture")
+        base = swarm.git("rev-parse","HEAD")
+        with patch("workers.worker", side_effect=ValueError("No changes returned")), \
+                patch("swarm.leader", side_effect=['{"tasks":["a.py | x"]}', '{"tasks":["b.py | x"]}',
+                    '{"approved":true,"feedback":"x=1"}', '{"approved":true,"feedback":"x=1"}']):
+            workers.execute(self.db, self.args, swarm)
+        self.assertEqual(base, swarm.git("rev-parse","HEAD"))
+        self.assertIsNone(swarm.pending(swarm.memory(self.db, 1)))

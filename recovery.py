@@ -42,16 +42,18 @@ def failures(db, task):
 
 def eligible(db, state, paused):
     # No successor may overtake a blocked team or touch a blocked file.
-    held, files, ready = set(), set(), []
+    held, files, ready, active = set(), set(), [], set()
     for task in state["tasks"]:
         if task["report"] is not None:
             continue
+        key = family(db, task)
         paths = {p.casefold() for p in workers.targets(task)}
-        if (task["id"] in paused or task["team"] in held or files & paths
+        if (key in active or task["id"] in paused or task["team"] in held or files & paths
                 or len(failures(db, task)) >= LIMIT):
             held.add(task["team"])
             files.update(paths)
         else:
+            active.add(key)
             ready.append(task)
     return ready
 
@@ -131,6 +133,9 @@ def handle(db, api, state, task, reason, patch, note):
     import quality
     signature = hashlib.sha256(patch).hexdigest()[:12] if patch else "no-patch"
     with db:
+        db.execute("BEGIN IMMEDIATE")
+        if len(failures(db, task)) >= LIMIT:
+            return "pause", []
         record(db, task, "failed", signature + " " + reason)
     reasons = failures(db, task)
     count = len(reasons)

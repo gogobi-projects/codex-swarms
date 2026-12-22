@@ -1,4 +1,4 @@
-# Codex Swarms v0.3
+# Codex Swarms v0.3.1
 
 Give a clean Git project a goal. Codex proposes up to three teams. One Gemini request per team creates up to three tasks each. Aider edits files using cloud models. The scheduler checks the results, commits them to a local swarm branch and records progress in SQLite. No automatic push or merge.
 
@@ -16,6 +16,18 @@ python $swarm resume 1 --jobs 1 --rounds 1
 ```
 
 Completed v0.1 tasks stay committed. Resume evaluates their integrated result and sends any new patches through Gemini before committing. Rejected patches go through the recovery process below. Codex evaluates the combined result. Only explicit approval with passing automated checks yields APPROVED for that commit. A rejection queues up to three scoped fixes per round. The default is one correction round, with a maximum of two. Use --rounds 0 for final inspection without automatic follow-up assignments. Pending tasks still run. Status shows the last verdict and commit. A resume may incur new review charges even on unchanged code.
+
+## Recover a truncated worker response
+
+Direct mode uses OpenRouter first. With --flash-retry the second attempt sends the task, assigned files and related excerpts to the configured Gemini Flash-Lite model. This consumes Gemini quota and may cost money on a billed project. It requires gemini-3.5-flash-lite or gemini-3.1-flash-lite. Without this flag the existing worker route stays in use. Two truncated responses pause that task instead of spending more requests on reassignment. On an unchanged response, Gemini can verify existing work against the assignment before a task closes without a commit. Final review still runs.
+
+Related tasks sharing one recovery budget run serially. For an already exhausted mission, use --retry-blocked once to renew the affected budgets. Prior history remains visible.
+
+```powershell
+$env:SWARM_DIRECT = "1"
+$env:GEMINI_MODEL = "gemini-3.5-flash-lite"
+python $swarm resume 1 --jobs 1 --rounds 1 --retry-blocked --flash-retry
+```
 
 ## Recovery after worker rejection
 

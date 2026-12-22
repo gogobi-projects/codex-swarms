@@ -48,7 +48,10 @@ def leader(prompt):
     for attempt in range(4):
         try:
             with urllib.request.urlopen(request, timeout=120) as response:
-                parts = json.load(response)["candidates"][0]["content"]["parts"]
+                candidate = json.load(response)["candidates"][0]
+                if candidate.get("finishReason") == "MAX_TOKENS":
+                    raise ValueError("Gemini output truncated")
+                parts = candidate["content"]["parts"]
             break
         except urllib.error.HTTPError as exc:
             exc.close()
@@ -193,6 +196,8 @@ def main():
             sub.add_argument("--retry-blocked", action="store_true", help="Renew exhausted task recovery budgets")
         sub.add_argument("--jobs", choices=(1, 2, 3), default=2, type=int)
         sub.add_argument("--test", choices=("python", "node", "syntax"), default="syntax")
+        sub.add_argument("--flash-retry", action="store_true",
+                         help="Allow Gemini Flash-Lite to edit files on the second direct attempt")
         sub.add_argument("--groq-free", action="store_true")
         sub.add_argument("--review", action="store_true", help="Compatibility flag. Review is mandatory.")
         sub.add_argument("--rounds", type=int, choices=(0, 1, 2), default=1)
