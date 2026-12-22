@@ -1,4 +1,4 @@
-"""A supervised development queue. Run from the target Git repository."""
+"""A development queue. Run from the target Git repository."""
 import argparse
 import json
 import os
@@ -13,7 +13,7 @@ import urllib.request
 
 def run(args, prompt=None):
     env = os.environ.copy()
-    for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+    for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY"):
         env.pop(key, None)
     return subprocess.run(args, input=prompt, capture_output=True, check=True,
                           encoding="utf-8", env=env, timeout=300).stdout.strip()
@@ -76,8 +76,8 @@ def plan(db, goal, base):
     for i, brief in enumerate(teams, 1):
         context = dict(goal=goal, teams=teams, your_team=i, prior_assignments=rows)
         raw = leader('Lead the numbered team (1-based). For your team only create 1-3 '
-                     'ordered Freebuff development assignments with tests. Avoid duplicate '
-                     'work. Return only JSON {"tasks":["assignment"]}. Context: ' +
+                     'ordered development assignments with tests. Each assignment MUST start with a comma-separated list of 1-5 editable project-relative file paths followed by | then instructions. Example: src/app.py,tests/test_app.py | Add search. Keep teams independent with disjoint files. Avoid duplicate '
+                     'work. Return only JSON {"tasks":["file.py | assignment"]}. Context: ' +
                      json.dumps(context))
         rows.extend((i, brief, task) for task in parse(raw, "tasks", 3))
     with db:
@@ -145,12 +145,25 @@ def main():
         if name == "report":
             sub.add_argument("task", type=int)
             sub.add_argument("note")
+    for name in ("run", "resume"):
+        sub = commands.add_parser(name)
+        if name == "run":
+            sub.add_argument("goal")
+        else:
+            sub.add_argument("mission", type=int)
+        sub.add_argument("--jobs", choices=(1, 2, 3), default=2, type=int)
+        sub.add_argument("--test", choices=("python", "node", "syntax"), default="syntax")
+        sub.add_argument("--groq-free", action="store_true")
+        sub.add_argument("--review", action="store_true")
     args = parser.parse_args()
     os.chdir(git("rev-parse", "--show-toplevel"))
     db = sqlite3.connect(Path(git("rev-parse", "--absolute-git-dir")) / "swarms.sqlite")
     db.row_factory = sqlite3.Row
     initialize(db)
-    if args.action == "plan":
+    if args.action in ("run", "resume"):
+        import workers
+        workers.execute(db, args, sys.modules[__name__])
+    elif args.action == "plan":
         if git("status", "--porcelain"):
             raise ValueError("Start with a clean working tree for a meaningful review.")
         if not os.getenv("GEMINI_API_KEY") or not os.getenv("GEMINI_MODEL"):

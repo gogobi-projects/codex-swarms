@@ -1,0 +1,81 @@
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import swarm
+import workers
+
+
+class Integration(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(tmp.name)
+        swarm.git("init", "-b", "main")
+        swarm.git("config", "user.name", "test")
+        swarm.git("config", "user.email", "test@example.com")
+        swarm.git("commit", "--allow-empty", "-m", "base")
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.row_factory = sqlite3.Row
+        swarm.initialize(self.db)
+        self.args = SimpleNamespace(action="run", goal="demo", jobs=2, test="syntax",
+                                    review=False, groq_free=False)
+        for mock in (patch.dict(os.environ, OPENROUTER_API_KEY="fake", GEMINI_API_KEY="fake",
+                                GEMINI_MODEL="fake", GROQ_API_KEY="fake"),
+                     patch("workers.shutil.which", return_value="aider"),
+                     patch("swarm.commander", return_value='{"teams":["lib","ui"]}'),
+                     patch("swarm.leader", side_effect=['{"tasks":["a.py | library"]}',
+                                                       '{"tasks":["b.py | ui"]}'])):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def test_parallel_retry(self):
+        def edit(root, paths, prompt, route):
+            path = root / paths[0]
+            path.write_text("x = 3" if path.exists() else "x =")
+        with patch("workers.edit", side_effect=edit):
+            workers.execute(self.db, self.args, swarm)
+        self.assertEqual(swarm.git("diff", "--name-only", "main"), "a.py\nb.py")
+        self.assertEqual(swarm.git("status", "--porcelain"), "")
+        self.assertEqual(swarm.git("worktree", "list").count("[swarm/"), 1)
+        self.assertTrue(all("attempt 2" in t["report"] for t in swarm.memory(self.db, 1)["tasks"]))
+
+    def test_resume(self):
+        def edit(root, paths, prompt, route):
+            if paths == ["b.py"]:
+                raise ValueError("quota")
+            (root / paths[0]).write_text("x = 1")
+        with patch("workers.edit", side_effect=edit), self.assertRaisesRegex(ValueError, "paused"):
+            workers.execute(self.db, self.args, swarm)
+        self.assertEqual(swarm.pending(swarm.memory(self.db, 1))["id"], 2)
+        self.args.action = "resume"
+        self.args.mission = 1
+        with patch("workers.edit", side_effect=lambda r,p,*a: (r/p[0]).write_text("x=2")):
+            workers.execute(self.db, self.args, swarm)
+        self.assertIsNone(swarm.pending(swarm.memory(self.db, 1)))
+
+    def test_paths_and_routes(self):
+        for name in ["../x", ".env", "C:/file", "key.pem", ".github/jobs", "/tmp/a", "-arg"]:
+            with self.assertRaises(ValueError):
+                workers.targets({"assignment": name + " | bad"})
+        self.assertEqual(workers.routes(self.args), [("openrouter/openrouter/free","OPENROUTER_API_KEY")])
+        self.assertNotIn("GEMINI_API_KEY", workers.env())
+
+    def test_adapter(self):
+        def fake(args, cwd, env, **kwargs):
+            self.assertNotIn("GEMINI_API_KEY", env)
+            self.assertNotIn("GROQ_API_KEY", env)
+            self.assertIn("--no-git", args)
+            (cwd/"example.py").write_text("x=1")
+            (cwd/"other").write_text("ignore")
+            return SimpleNamespace(returncode=0)
+        with patch("workers.subprocess.run", side_effect=fake):
+            workers.edit(Path.cwd(), ["example.py"], "test", workers.routes(self.args)[0])
+        self.assertFalse(Path("other").exists())
+        self.assertTrue(Path("example.py").exists())

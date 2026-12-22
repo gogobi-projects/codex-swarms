@@ -1,74 +1,66 @@
 # Codex Swarms
 
-A supervised, single-machine development queue for one Git working tree at a time.
-Codex CLI inspects the project in read-only mode and produces up to three ordered team briefs.
-A separate Gemini Pro request per team breaks each brief into up to three tasks.
-You start each Freebuff session and record the result. Codex reviews the actual working tree
-against the starting commit after all reports are in. No automatic merge, push or deployment.
+Give a clean Git project a goal. Codex proposes up to three teams. One Gemini Pro request per team creates up to three tasks each. Aider edits files using cloud models. The scheduler checks the results, commits them to a local swarm branch and records progress in SQLite. No automatic push or merge.
 
-## Setup (PowerShell 7)
+## Windows quick start
 
-Install Python 3.11+, Git, Node.js and the two CLIs if missing.
+Use PowerShell in the cloned codex-swarms folder. Install Git, Python 3.11–3.13, Node.js and Codex CLI first. Sign in with codex login. Configure your Git author name and email if you have never committed on this machine.
 
 ```powershell
-npm install -g @openai/codex freebuff
-codex login
+git pull --ff-only
+python -m pip install aider-install
+aider-install
+aider --version
+codex login status
 python -m unittest -v
-$swarm = (Resolve-Path ./swarm.py).Path
+$swarm = (Resolve-Path .\swarm.py).Path
 ```
 
-Run the last two lines in the extracted project folder. Then change directories to
-the Git project you want to work on. Use a clean branch with at least one commit.
-Only use trusted projects that you can share with these providers.
-Choose an available text Pro model from https://ai.google.dev/gemini-api/docs/models
-and check your project's quota and pricing. The ID below is an example.
-Use a fresh restricted key from https://aistudio.google.com/apikey.
+If the installer changed PATH, reopen PowerShell in this folder. Create a key at [OpenRouter](https://openrouter.ai/settings/keys) and a fresh [Gemini key](https://aistudio.google.com/api-keys). Check Gemini pricing and select an available Pro text model in your project. The model ID below is an example.
 
 ```powershell
-$env:GEMINI_MODEL = 'gemini-3.1-pro-preview'
-$env:GEMINI_API_KEY = Read-Host 'Gemini key' -MaskInput
-try {
-    python $swarm plan "Add a health endpoint and a regression test"
-} finally {
-    Remove-Item Env:GEMINI_API_KEY
+function Read-SwarmKey($label) {
+    $value = Read-Host $label -AsSecureString
+    return [System.Net.NetworkCredential]::new("", $value).Password
 }
+$env:OPENROUTER_API_KEY = Read-SwarmKey "OpenRouter key"
+$env:GEMINI_API_KEY = Read-SwarmKey "Gemini key"
+$env:GEMINI_MODEL = "gemini-3.1-pro-preview"
 ```
 
-The goal and Codex briefs go to Gemini, including any project details in those briefs.
-The key is sent to Google in a header and removed from the Codex child environment.
-Keep credentials out of prompts, reports and files. Provider usage may incur charges.
+Keep that window open. Create a separate demo repository so the swarm never edits its own installation.
 
-## Run one mission
+```powershell
+$demo = Join-Path $HOME ("swarm-demo-" + [guid]::NewGuid().ToString("N"))
+git init -b main $demo
+Set-Location $demo
+git commit --allow-empty -m "Start demo"
+python $swarm run "Create a calculator in one self-contained index.html with inline CSS and JavaScript. Use one team and one task."
+git diff main HEAD
+```
 
-Use the printed mission ID in place of 1. Task IDs are global and appear in each handoff.
+For an existing project, change to its clean Git working directory instead. Use one mission at a time. Keep the controller outside the target project. Inspect all changes before running generated code or merging.
+
+## Control and costs
+
+- Default worker route is [OpenRouter free](https://openrouter.ai/docs/guides/routing/routers/free-router). The selected model can vary. Supply only OPENROUTER_API_KEY for this route. No paid fallback is configured.
+- Optional: supply GROQ_API_KEY and pass --groq-free to enable GPT-OSS 120B on Groq. Verify your free plan first. This flag cannot detect or prevent charges on a paid Groq account. With both services, the second attempt goes to Groq.
+- Codex and Gemini usage still counts against your plans. The scheduler invokes Codex once for planning and Gemini once per team. Add --review for a final Codex inspection. Worker failures never automatically trigger premium calls. These are invocation limits, not token caps. Aider and Codex may make several requests internally.
+- Default --jobs 2, range 1–3. One task per team can run concurrently. Teams should be independent. Use --jobs 1 for ordered dependencies. Each worker gets its assignment, team brief, goal, four short prior reports and up to five assigned files totaling 48 KB. Each gets two attempts. Small self-contained edits work best.
+- Default checks require nonempty files, compile Python, parse JSON and run node --check for JS files. HTML and CSS get no functional checks. For real suites install Docker, pull python:3.12-slim or node:22-slim, and add --test python or --test node. Python uses unittest discovery under tests/ and Node uses node --test. Use standard-library projects. The container has a read-only tracked snapshot, no network and a 60-second test limit. New tests can pass without proving the goal. Review the diff.
+- Workers use detached Git worktrees and temporary editing folders. Only assigned files are copied back. Worktrees are not security sandboxes. Use trusted repositories without secrets. Assigned sources and some diagnostics go to external model providers. Git hooks and local tools run as you. Shared memory is plaintext under the Git metadata directory. Close the terminal after use to clear session keys.
+
+## Recovery and inspection
+
+Replace 1 with the mission ID printed by run. Use the same test and routing options when resuming on the unchanged swarm branch. Resume starts another worker attempt cycle without paying for another plan. If a parallel job fails, later uncommitted jobs may need to run again.
 
 ```powershell
 python $swarm list
 python $swarm status 1
-python $swarm next 1
+python $swarm resume 1 --jobs 1
+python $swarm review 1
 ```
 
-Read the prompt, then copy it with `python $swarm next 1 | Set-Clipboard`.
-Start `freebuff` yourself in the same project, sign in if prompted, paste the prompt,
-and supervise the session. Inspect the diff and tests. Exit Freebuff and record the
-actual outcome, replacing both IDs and the example text below.
+The original manual workflow remains available through plan, next, report and review. Use resume on a new untouched plan only if assignments follow the format `a.py,b.py | instructions`. Older free-form plans require manual completion. Avoid mixing manual reports with automatic runs. If a commit fails or you interrupt integration, inspect git status before continuing.
 
-```powershell
-python $swarm report 1 1 "Implemented GET /health. Smoke test passed."
-python $swarm next 1
-```
-
-Repeat until all tasks have reports. If blocked, keep the current task open.
-Run `python $swarm review 1` and inspect the verdict. You can revise and run review again.
-Stay on the same branch through review. Do not overlap missions in the same working tree.
-
-## Memory and limits
-
-The CLI stores goals, base commits, briefs, assignments, reports and the latest review
-in swarms.sqlite under the Git metadata directory. The database is local and unencrypted.
-Freebuff receives a snapshot via your prompt. Later Gemini leaders see earlier assignments
-during planning. Codex sees all reports at review. This is sequential, with no background
-workers or automatic synchronization across machines. Freebuff requires human initiation
-and active supervision under https://freebuff.com/terms-of-service.
-
-Tests use simulated provider calls and temporary SQLite databases. They require no credentials.
+Offline tests simulate model calls and use real temporary Git repositories. Live accounts, Docker and Windows installation are separate checks.

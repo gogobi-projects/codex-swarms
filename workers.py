@@ -1,0 +1,246 @@
+"""Bounded Aider workers. Only the scheduler writes SQLite or integrates patches."""
+import concurrent.futures
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import re
+import shutil
+import subprocess
+import tempfile
+import uuid
+
+
+def targets(task):
+    names, sep, prompt = task["assignment"].partition("|")
+    paths = list(dict.fromkeys(n.strip() for n in names.split(",")))
+    if not sep or not prompt.strip() or not 1 <= len(paths) <= 5:
+        raise ValueError("Invalid assignment. Expected file.py | instructions")
+    for name in paths:
+        for part in name.split("/"):
+            if (not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", part)
+                    or part.endswith(".") or PureWindowsPath(part).is_reserved()
+                    or re.search(r"secret|credential|password|^id_rsa|\.(pem|key|env|pfx)$", part, re.I)):
+                raise ValueError("Unsafe task path")
+    return paths
+
+
+def routes(args):
+    result = []
+    if os.getenv("OPENROUTER_API_KEY"):
+        result.append(("openrouter/openrouter/free", "OPENROUTER_API_KEY"))
+    if args.groq_free and os.getenv("GROQ_API_KEY"):
+        result.append(("groq/openai/gpt-oss-120b", "GROQ_API_KEY"))
+    if not result:
+        raise ValueError("Set OPENROUTER_API_KEY or explicitly enable a free Groq account.")
+    return result
+
+
+def env():
+    allowed = ("PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT",
+               "TEMP", "TMP", "LANG", "COMSPEC", "PATHEXT", "WINDIR")
+    return {k: os.environ[k] for k in allowed if k in os.environ}
+
+
+def command(root, *args, data=None):
+    return subprocess.run(["git", "-C", str(root), *args], input=data, env=env(),
+                          capture_output=True, check=True, timeout=90).stdout
+
+
+def read(root, name):
+    path = root / name
+    if path.resolve() != path.absolute() or path.is_symlink():
+        raise ValueError("Links are not allowed")
+    if not path.exists():
+        return b""
+    if not path.is_file() or path.stat().st_size > 64000:
+        raise ValueError("Expected small source files")
+    raw = path.read_bytes()
+    if b"\0" in raw:
+        raise ValueError("Binary file")
+    raw.decode()
+    return raw
+
+
+def check(root, names, suite):
+    for name in names:
+        raw = read(root, name)
+        if not raw.strip():
+            raise ValueError("Missing or empty file " + name)
+        if name.endswith(".py"):
+            compile(raw.decode("utf-8-sig"), name, "exec")
+        elif name.endswith(".json"):
+            json.loads(raw)
+        elif name.endswith((".js", ".cjs", ".mjs")):
+            result = subprocess.run(["node", "--check", str(root / name)], env=env(), capture_output=True, timeout=15)
+            if result.returncode:
+                raise ValueError("Invalid JavaScript: " + result.stderr.decode(errors="replace")[:400])
+    if suite == "syntax":
+        return
+    image, cmd = (("python:3.12-slim", ["python", "-B", "-m", "unittest", "discover", "-s", "tests"])
+                  if suite == "python" else ("node:22-slim", ["node", "--test"]))
+    # Only mount a copy of tracked files. Exclude Git metadata and ignored secrets.
+    with tempfile.TemporaryDirectory() as tmp:
+        snapshot = Path(tmp).resolve()
+        for entry in command(root, "ls-files", "-z").split(b"\0"):
+            if not entry:
+                continue
+            name = entry.decode()
+            source = root / name
+            if source.resolve() != source.absolute() or not source.is_file():
+                raise ValueError("Test snapshot requires regular files")
+            dest = snapshot / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, dest)
+        snapshot.chmod(0o755)
+        proc = subprocess.run(["docker", "run", "--rm", "--pull=never", "--network=none",
+                           "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                           "--memory=512m", "--cpus=1", "--pids-limit=80", "--user=65534",
+                           "--tmpfs=/tmp:size=64m", "-v", f"{snapshot}:/src:ro", "-w", "/src",
+                           image, "timeout", "60", *cmd], env=env(), capture_output=True, timeout=90)
+    log = (proc.stdout + proc.stderr).decode(errors="replace")
+    if proc.returncode or re.search(r"Ran 0 tests|# tests 0\b", log):
+        raise ValueError("Test failure: " + log[-700:])
+
+
+def edit(root, paths, prompt, route):
+    model, key = route
+    with tempfile.TemporaryDirectory() as tmp:
+        box = Path(tmp).resolve()
+        original = {}
+        for name in paths:
+            original[name] = read(root, name)
+            (box / name).parent.mkdir(parents=True, exist_ok=True)
+            (box / name).write_bytes(original[name])
+        if sum(map(len, original.values())) > 48000:
+            raise ValueError("Task input exceeds 48 KB")
+        msg = box / ".task"
+        msg.write_text(prompt, encoding="utf-8")
+        empty = box / ".empty"
+        empty.touch()
+        args = ["aider", "--model", model, "--weak-model", model, "--edit-format", "whole",
+                "--no-git", "--no-auto-lint", "--no-auto-test", "--no-suggest-shell-commands",
+                "--no-analytics", "--no-check-update", "--no-stream", "--yes-always",
+                "--config", str(empty), "--env-file", str(empty), "--message-file", str(msg), *paths]
+        proc = subprocess.run(args, cwd=box, env={**env(), key: os.environ[key]},
+                              capture_output=True, stdin=subprocess.DEVNULL, timeout=300)
+        if proc.returncode:
+            raise ValueError("Aider failed. Check model access and quota.")
+        changes = {name: read(box, name) for name in paths}
+        if changes == original:
+            raise ValueError("No edits. Check quota or task scope.")
+        for name, raw in changes.items():
+            if not raw.strip():
+                raise ValueError("Empty file")
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_bytes(raw)
+
+
+def worker(base, state, task, args):
+    paths = targets(task)
+    history = [t["report"][:200] for t in state["tasks"] if t["report"]][-4:]
+    prompt = json.dumps(dict(goal=state["goal"], team=task["brief"], task=task["assignment"],
+                             previous=history)) + "\nEdit only supplied files. Never run commands."
+    pool = routes(args)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve() / "job"
+        command(".", "worktree", "add", "--detach", str(root), base)
+        try:
+            for attempt in range(2):
+                route = pool[attempt % len(pool)]
+                try:
+                    edit(root, paths, prompt, route)
+                    check(root, paths, args.test)
+                    command(root, "add", "--", *paths)
+                    patch = command(root, "diff", "--cached", "--binary", "--no-ext-diff")
+                    if not patch:
+                        raise ValueError("No diff")
+                    note = f"{route[0]} attempt {attempt+1}, {args.test} checks: " + ", ".join(paths)
+                    return patch, note[:500]
+                except (ValueError, SyntaxError, subprocess.TimeoutExpired) as error:
+                    prompt += "\nRepair the previous attempt. Diagnostic data: " + str(error)[-800:]
+            raise ValueError(f"Task {task['id']} paused after two attempts. Check quota, files and tests.")
+        finally:
+            command(".", "worktree", "remove", "--force", str(root))
+
+
+def batch(state, jobs):
+    selected, used, teams = [], set(), set()
+    for task in state["tasks"]:
+        if task["report"] is not None:
+            continue
+        if task["team"] in teams:
+            continue
+        teams.add(task["team"])
+        paths = {p.lower() for p in targets(task)}
+        if paths & used:
+            continue
+        selected.append(task)
+        used.update(paths)
+        if len(selected) >= jobs:
+            break
+    return selected
+
+
+def execute(db, args, api):
+    routes(args)
+    if not shutil.which("aider"):
+        raise ValueError("Install aider-chat first.")
+    if args.test != "syntax":
+        image = "python:3.12-slim" if args.test == "python" else "node:22-slim"
+        if not shutil.which("docker") or subprocess.run(
+                ["docker", "image", "inspect", image], env=env(), capture_output=True,
+                timeout=15).returncode:
+            raise ValueError(f"Start Docker and run docker pull {image}")
+    if api.git("status", "--porcelain"):
+        raise ValueError("Use a clean working tree.")
+    if not api.git("config", "user.name") or not api.git("config", "user.email"):
+        raise ValueError("Configure Git author identity.")
+    head = api.git("rev-parse", "HEAD")
+    if args.action == "run":
+        if not os.getenv("GEMINI_API_KEY") or not os.getenv("GEMINI_MODEL"):
+            raise ValueError("Set GEMINI_API_KEY and GEMINI_MODEL.")
+        mid = api.plan(db, args.goal, head)
+    else:
+        mid = args.mission
+    print("Mission", mid, flush=True)
+    db.execute("CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, branch TEXT, head TEXT)")
+    row = db.execute("SELECT branch,head FROM runs WHERE id=?", (mid,)).fetchone()
+    state = api.memory(db, mid)
+    if not row:
+        if head != state["base"] or any(t["report"] for t in state["tasks"]):
+            raise ValueError("Start from an untouched plan on its base commit.")
+        for t in state["tasks"]:
+            targets(t)
+        branch = f"swarm/{mid}-{uuid.uuid4().hex[:6]}"
+        api.git("switch", "-c", branch)
+        with db:
+            db.execute("INSERT INTO runs VALUES(?,?,?)", (mid, branch, head))
+    elif tuple(row) != (api.git("branch", "--show-current"), head):
+        raise ValueError(f"Resume from {row[0]} at {row[1]}")
+    root = Path.cwd()
+    while tasks := batch(state, args.jobs):
+        print("Dispatching", [t["id"] for t in tasks], flush=True)
+        with concurrent.futures.ThreadPoolExecutor(args.jobs) as executor:
+            futures = [executor.submit(worker, head, state, task, args) for task in tasks]
+            for task, future in zip(tasks, futures):
+                patch, note = future.result()
+                if (api.git("status", "--porcelain") or api.git("rev-parse", "HEAD") != head
+                        or api.git("branch", "--show-current") != db.execute(
+                            "SELECT branch FROM runs WHERE id=?", (mid,)).fetchone()[0]):
+                    raise ValueError("Working tree changed during run.")
+                command(root, "apply", "--index", data=patch)
+                try:
+                    check(root, targets(task), args.test)
+                except Exception:
+                    command(root, "apply", "--reverse", "--index", data=patch)
+                    raise
+                api.git("commit", "-m", f"Swarm {mid} task {task['id']}")
+                head = api.git("rev-parse", "HEAD")
+                with db:
+                    db.execute("UPDATE tasks SET report=? WHERE id=?", (note+" "+head, task["id"]))
+                    db.execute("UPDATE runs SET head=? WHERE id=?", (head, mid))
+                print(note, flush=True)
+        state = api.memory(db, mid)
+    print("Inspect changes with git diff", state["base"], "HEAD")
+    if args.review:
+        print(api.review(db, mid))
