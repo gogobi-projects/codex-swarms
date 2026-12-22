@@ -104,3 +104,40 @@ def layout_errors(page, rules, width):
             if size < pixels:
                 errors.append(f"{selector} font {size:g}px, minimum {pixels}px")
     return [f"Layout at {width}px: " + "; ".join(errors)] if errors else []
+
+
+def scoreboard(steps, layout):
+    """Recognize the Match Point test profile, including existing missions."""
+    import benchmark
+    return steps == benchmark.SPEC["steps"] and layout == benchmark.SPEC["layout"]
+
+
+def score_rows(page, width):
+    """Stress only rendering after the normal screenshot, in a disposable page."""
+    ids = ("home-plus", "home-minus", "away-plus", "away-minus")
+    def bounds():
+        return [page.locator("#" + name).bounding_box() for name in ids]
+
+    initial = bounds()
+    if not all(initial):
+        return [f"Layout at {width}px: score buttons must be visible"]
+    # Preserve stacked designs. Only side-by-side teams share a control row.
+    def span(pair):
+        return min(b["x"] for b in pair), max(b["x"]+b["width"] for b in pair)
+    left, right = span(initial[:2]), span(initial[2:])
+    if min(left[1], right[1]) > max(left[0], right[0]):
+        return []
+    long_score = "12345678" if width == 1440 else "12345"
+    for home, away in ((long_score, "0"), ("0", long_score)):
+        for name, value in (("home",home), ("away",away)):
+            page.locator("#"+name).evaluate("(el, value) => { el.textContent = value; }", value)
+        boxes = bounds()
+        if not all(boxes):
+            return [f"Layout at {width}px: keep score buttons visible with {home} vs {away}"]
+        offset = max(abs(a["y"]-b["y"]) for a,b in zip(boxes[:2],boxes[2:]))
+        if offset > 2:
+            return [f"Layout at {width}px: control rows misaligned by {offset:.1f}px with "
+                    f"Home {home} vs Away {away}. Let the score area fill remaining height "
+                    "in both equal-height panels (flex-grow: 1 in a column flexbox). "
+                    "Keep numerals centered, wrapping and readable."]
+    return []

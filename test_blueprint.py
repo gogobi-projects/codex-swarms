@@ -69,3 +69,36 @@ class BlueprintTests(unittest.TestCase):
         ok, feedback = quality.visual_decision(json.dumps(report))
         self.assertFalse(ok)
         self.assertIn("Reset detached",feedback)
+
+    def test_score_profile_includes_saved_missions(self):
+        self.assertTrue(acceptance.scoreboard(benchmark.SPEC["steps"],benchmark.SPEC["layout"]))
+        self.assertFalse(acceptance.scoreboard([],benchmark.SPEC["layout"]))
+
+    def test_unequal_scores_both_sides(self):
+        for width, long_score in ((390,"12345"), (1440,"12345678")):
+            for defect in ("home", "away", None):
+                scores = {"home":"1","away":"0"}
+                page = Mock()
+                def locate(selector):
+                    name = selector[1:].split("-")[0]
+                    el = Mock()
+                    el.evaluate.side_effect = lambda script, value: scores.update({name:value})
+                    shift = 64 if name == defect and scores[name] == long_score else 0
+                    el.bounding_box.return_value = dict(x=10 if name=="home" else 210,
+                                                       width=48, y=200+shift)
+                    return el
+                page.locator.side_effect = locate
+                errors = acceptance.score_rows(page,width)
+                if defect:
+                    self.assertIn("64.0px",errors[0])
+                    self.assertIn(long_score,errors[0])
+                    self.assertTrue(quality.layout_only(errors[0]))
+                else:
+                    self.assertEqual(errors,[])
+                    self.assertEqual(scores,dict(home="0",away=long_score))
+
+    def test_stacked_scores(self):
+        page = Mock()
+        page.locator.return_value.bounding_box.return_value = dict(x=20,width=48,y=32)
+        self.assertEqual(acceptance.score_rows(page,390),[])
+        page.locator.return_value.evaluate.assert_not_called()

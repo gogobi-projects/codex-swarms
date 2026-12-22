@@ -22,6 +22,9 @@ SPEC = {
         "Design a cohesive sports scoreboard. Center Reset directly below the score panels "
         "within 20px of viewport center. Use 44px minimum controls and 56px minimum score type. "
         "Use distinct accessible team accents, clear labels and a deliberate spacing scale.",
+        "When side by side, align both teams' controls even if only one score wraps. "
+        "Let score areas grow equally and center the numerals. Test 12345678 vs 0 on desktop "
+        "and 12345 vs 0 on phones, then swap the teams.",
         "Use numeric-only #home and #away score displays. Both start at 0.",
         "Use labelled buttons #home-plus, #away-plus, #home-minus, #away-minus. Scores never go below 0.",
         "Persist both scores in localStorage. #reset immediately resets both scores and the saved state.",

@@ -316,6 +316,9 @@ def browser_check(folder, expense, recovery=False, steps=(), layout=()):
                 image = folder / f"screen-{width}.png"
                 page.screenshot(path=str(image), animations="disabled", full_page=expense)
                 images.append(image)
+                if acceptance.scoreboard(steps, layout) and not errors:
+                    print(f"Checking unequal score lengths at {width}px", flush=True)
+                    errors.extend(acceptance.score_rows(page, width))
                 if expense and width == 390 and not errors:
                     for phone_width in (391, 430):
                         page.set_viewport_size(dict(width=phone_width, height=height))
@@ -402,6 +405,10 @@ def final(api, state, suite):
         evidence = dict(goal=state["goal"], base=state["base"], checks=suite,
                         frozen_acceptance=contract, browser_steps_passed_per_width=len(steps),
                         layout_checks_passed_per_width=len(layout),
+                        score_layout_probe=("After screenshots, changed display text only. Checked "
+                            "side-by-side control alignment with both teams taking turns showing "
+                            "12345678 vs 0 at 1440px and 12345 vs 0 at 390px. Stacked panels exempt."
+                            if acceptance.scoreboard(steps, layout) else None),
                         errors=errors, screenshots=len(images), expense_probe=bool(images and expense),
                         probe_results=("At both 1440px and 390px in separate profiles, SalaryQA income 100 "
                                        "and FoodQA expense 25 were submitted. Both names and 75 visible "
@@ -526,7 +533,7 @@ def revisions(api, state, feedback):
         name = styles[0]
         print("Routing layout feedback directly to", name, flush=True)
         detail = ("Fix the reported layout only. " + feedback[:1800])
-        if re.search(r"history|amount|table|header", feedback, re.I):
+        if "expense tracker" in state["goal"].lower() and re.search(r"history|amount|table|header", feedback, re.I):
             detail += (" Target the actual table, not its tbody. Use matching th and td padding "
                        "and alignment, right-align both fourth cells. For phones through at least "
                        "430px, extend the single-column breakpoint, remove table min-width, "
