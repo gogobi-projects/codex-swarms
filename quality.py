@@ -80,19 +80,72 @@ CONTROL_BOUNDS = """elements => elements.map(el => {
 })"""
 
 
-def mobile_controls(page):
+def mobile_controls(page, width=390):
     controls = page.locator("form").first.locator(
         'input:not([type=hidden]), select, textarea, button')
     boxes = controls.evaluate_all(CONTROL_BOUNDS)
     clipped = [b["name"][:40] for b in boxes if not b["visible"] or
                b["x"] < b["left"] - 1 or b["end"] > b["right"] + 1]
     if clipped:
-        return ("At 390px these form controls are clipped or hidden: " + ", ".join(clipped[:6]) +
+        return (f"At {width}px these form controls are clipped or hidden: " + ", ".join(clipped[:6]) +
                 ". Fix the layout CSS. Use a single minmax(0,1fr) mobile column. Reset desktop "
                 "grid-column and grid-row placement on every direct child, including history, "
                 "to avoid implicit tracks. Use min-width:0 and border-box sizing. Only the history "
                 "table wrapper may scroll horizontally. Do not mask overflow on the page.")
     return None
+
+
+# Measure rendered text: a container can hide overflow even when body width is fine.
+HISTORY_LAYOUT = """() => {
+    const problems = new Set();
+    const bounds = cell => {
+        const range = document.createRange();
+        range.selectNodeContents(cell);
+        const r = range.getBoundingClientRect();
+        let left = 0, right = document.documentElement.clientWidth;
+        for (let n = cell; n; n = n.parentElement) {
+            if (getComputedStyle(n).overflowX === 'visible') continue;
+            const x = n.getBoundingClientRect().left + n.clientLeft;
+            left = Math.max(left, x);
+            right = Math.min(right, x + n.clientWidth);
+        }
+        const box = cell.getBoundingClientRect();
+        return {left:r.left, right:r.right, center:(r.left+r.right)/2,
+            visible:r.width > 0 && r.height > 0 && getComputedStyle(cell).visibility === 'visible'
+                && r.left >= Math.max(left,box.left)-1 && r.right <= Math.min(right,box.right)+1};
+    };
+    for (const row of document.querySelectorAll('tr')) {
+        if (!/SalaryQA|FoodQA/.test(row.textContent) || row.cells.length < 4) continue;
+        const table = row.closest('table');
+        const headers = table.querySelectorAll('th');
+        const amount = bounds(row.cells[3]);
+        if (!amount.visible) problems.add('clipped Amount value');
+        if (headers.length < 4) continue;
+        const desktop = innerWidth >= 1000;
+        if ((desktop || headers[3].getClientRects().length) && !bounds(headers[3]).visible)
+            problems.add('clipped Amount heading');
+        if (desktop) {
+            for (let i=0; i<4; i++) {
+                const a = bounds(headers[i]), b = bounds(row.cells[i]);
+                if (!['left','right','center'].some(k => Math.abs(a[k]-b[k]) <= 3))
+                    problems.add('misaligned header and values in column ' + (i+1));
+            }
+        }
+    }
+    return Array.from(problems);
+}"""
+
+
+def inspect_layout(page, width):
+    errors = []
+    if width < 600:
+        clipped = mobile_controls(page, width)
+        if clipped:
+            errors.append(clipped)
+    issues = page.evaluate(HISTORY_LAYOUT)
+    if issues:
+        errors.append(f"History layout at {width}px: " + ", ".join(issues))
+    return errors
 
 
 def tracker(page):
@@ -168,12 +221,11 @@ def browser_check(folder, expense):
                 if expense:
                     try:
                         clipped = mobile_controls(page) if width == 390 else None
-                        if not clipped:
-                            tracker(page)
-                            if width == 390:
-                                clipped = mobile_controls(page)
                         if clipped:
                             errors.append(clipped)
+                        else:
+                            tracker(page)
+                            errors.extend(inspect_layout(page, width))
                     except (Error, ValueError) as exc:
                         errors.append(f"At {width}px income, expense or reload check failed: " + str(exc)[:200])
                 if not page.locator("body").inner_text().strip():
@@ -184,6 +236,12 @@ def browser_check(folder, expense):
                 image = folder / f"screen-{width}.png"
                 page.screenshot(path=str(image), animations="disabled", full_page=expense)
                 images.append(image)
+                if expense and width == 390 and not errors:
+                    for phone_width in (391, 430):
+                        page.set_viewport_size(dict(width=phone_width, height=height))
+                        errors.extend(inspect_layout(page, phone_width))
+                        if page.evaluate("document.documentElement.scrollWidth > innerWidth + 1"):
+                            errors.append(f"Horizontal overflow at {phone_width}px")
                 context.close()
             browser.close()
     except Error as exc:
@@ -219,18 +277,40 @@ def final(api, state, suite):
         return ok and not errors, (" ".join(errors) + " " + feedback).strip()
 
 
+def layout_only(feedback):
+    visual = re.search(r"\b(clips?|clipped|clipping|overflow|misaligned|align|alignment|"
+                       r"spacing|grid|breakpoint|layout|padding|gutter|stacked)\b", feedback, re.I)
+    other = re.search(r"\.js\b|javascript|storage|persist|reload|corrupt|malformed|"
+                      r"validation|exception|missing|incorrect|wrong (?:amount|total|balance)|"
+                      r"submit|sorting|data loss|failed|broken|does not|doesn't|"
+                      r"\b(?:add|change|edit|modify) (?:the )?(?:html|markup|function)", feedback, re.I)
+    return bool(visual and not other)
+
+
 def revisions(api, state, feedback):
     owners = {}
     for task in state["tasks"]:
         for name in workers.targets(task):
             owners.setdefault(name, task)
-    prompt = ('Turn the rejection into 1-3 specific corrective assignments. Use only listed paths. '
-              'Browser evidence and reloading at both widths are handled by the controller. '
-              'Do not create tests or expose functions solely to produce screenshots. '
-              'Exactly one file per task. Cover all affected files. Never copy the entire verdict. '
-              'Assign field names, persistent labels and value spans to HTML, FormData, value '
-              'updates and dynamic row ordering to JS, responsive layout and spacing to CSS '
-              'when applicable. Specify shared IDs and contracts. No unrelated changes. '
+    styles = [name for name in owners if name.endswith(".css")]
+    if len(styles) == 1 and layout_only(feedback):
+        name = styles[0]
+        print("Routing layout feedback directly to", name, flush=True)
+        detail = ("Fix the reported layout only. " + feedback[:1800])
+        if re.search(r"history|amount|table|header", feedback, re.I):
+            detail += (" Target the actual table, not its tbody. Use matching th and td padding "
+                       "and alignment, right-align both fourth cells. For phones through at least "
+                       "430px, extend the single-column breakpoint, remove table min-width, "
+                       "use compact padding and allow descriptions to wrap. Reserve enough "
+                       "space for unbroken currency. No clipping or horizontal scrolling.")
+        return [(state["id"], owners[name]["team"], "CSS only. Preserve functionality and desktop layout "
+                 "except as requested. Check at 390, 391, 430 and 1440px.", name + " | " + detail)]
+    prompt = ('Turn the rejection into the minimum 1-3 specific corrective assignments. '
+              'Only assign defects explicitly identified in feedback. A file mentioned as '
+              'context need not change. Layout and alignment belong in CSS when possible. '
+              'The controller already handles browser verification and screenshots. '
+              'Do not create test tasks solely to provide evidence. Only listed paths. '
+              'Exactly one file per task. Preserve unrelated behavior. '
               'Return JSON {"tasks":["file1 | local instructions"]}. '
               + json.dumps(dict(goal=state["goal"], files=list(owners), feedback=feedback)))
     result = []

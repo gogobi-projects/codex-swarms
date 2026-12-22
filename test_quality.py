@@ -82,8 +82,59 @@ class Gates(unittest.TestCase):
             self.assertEqual(errors, [])
             self.assertEqual([c.kwargs["viewport"]["width"] for c in browser.new_context.call_args_list],
                              [1440, 390])
+            self.assertEqual([c.args[0]["width"] for c in pages[1].set_viewport_size.call_args_list],
+                             [391, 430])
             self.assertEqual(events, [("populate", pages[0]), ("shot", pages[0], True),
                                       ("populate", pages[1]), ("shot", pages[1], True)])
+
+    def test_layout_routing(self):
+        state = dict(id=1, goal="expense tracker", tasks=[
+            dict(team=team, assignment=path+" | original")
+            for team, path in enumerate(("index.html", "styles.css", "app.js", "tests/test_app.js"), 1)])
+        api = Mock()
+        for feedback in (
+                "At 390px the history panel clips the Amount heading. In index.html, "
+                "#transaction-list is the tbody, so the table-layout rule targets the wrong element.",
+                "At 390px, the history panel clips the Amount heading and the $100.00 income value. "
+                "Extend the stacked layout to phone widths. On desktop, align the history headers.",
+                "History layout at 391px: clipped Amount value"):
+            rows = quality.revisions(api, state, feedback)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0][1], 2)
+            self.assertTrue(rows[0][3].startswith("styles.css | "))
+            self.assertIn(feedback, rows[0][3])
+        api.leader.assert_not_called()
+        self.assertFalse(quality.layout_only("The grid clips. Stored rows do not persist."))
+        self.assertFalse(quality.layout_only("Fix layout and app.js validation."))
+
+    def test_history_bounds(self):
+        import json
+        import subprocess
+        script = """
+        let innerWidth = 390, limit = 350, offset = 0;
+        const getComputedStyle = el => ({overflowX: el.overflow || 'visible', visibility:'visible'});
+        const panel = {overflow:'hidden',clientLeft:0,get clientWidth(){return limit},
+            getBoundingClientRect:()=>({left:0})};
+        const cell = x => ({parentElement:panel, getClientRects:()=>[1],
+            getBoundingClientRect:()=>({left:x,right:x+90}),
+            textBox:()=>({left:x+4,right:x+65,width:61,height:15})});
+        const row = {textContent:'SalaryQA', cells:[0,90,180,300].map(cell),
+            closest:()=>({querySelectorAll:()=>[0,90,180,300+offset].map(cell)})};
+        const document = {documentElement:{get clientWidth(){return innerWidth}},
+            querySelectorAll:()=>[row], createRange:()=>({
+            selectNodeContents(el){this.el=el}, getBoundingClientRect(){return this.el.textBox()}})};
+        const inspect = """ + quality.HISTORY_LAYOUT + """;
+        const clipped = inspect();
+        limit=390;
+        const good = inspect();
+        innerWidth=1440; limit=1440; offset=15;
+        console.log(JSON.stringify([clipped,good,inspect()]));
+        """
+        clipped, good, bad = json.loads(subprocess.check_output(["node", "-e", script]))
+        self.assertIn("clipped Amount value", clipped)
+        self.assertIn("clipped Amount heading", clipped)
+        self.assertEqual(good, [])
+        self.assertIn("misaligned header and values in column 4", bad)
 
     def test_scope(self):
         with patch("swarm.leader", return_value='{"tasks":["unrelated.js | edit"]}'), \
