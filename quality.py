@@ -47,13 +47,21 @@ def inspect_patch(api, state, task, patch, note):
     if all(name.endswith(".html") for name in paths) and any(
             line.startswith("+") and re.search(r">\s*\\n\s*<", line) for line in text.splitlines()):
         return False, "Use actual line breaks between HTML elements instead of literal backslash-n."
+    css = {}
+    for path in paths:
+        if path.endswith(".css"):
+            source = workers.read(Path.cwd(), path).decode()
+            if source and len(source) <= 12000:
+                css[path] = source
     return review_decision(api,
+        "For CSS, apply the diff mentally to the supplied pre-edit rules. Count unchanged "
+        "shared selectors toward requirements. Do not demand duplicate declarations. "
         "Judge only the requested changes in editable files. Reject defects introduced by this "
         "patch and missing assigned work. Do not require edits to other files. CSS layout, "
         "JS behavior and HTML structure belong to their respective owners unless inline. "
         "The integrated review handles cross-file behavior and appearance. "
         + FORMAT + json.dumps(dict(editable=paths, assignment=task["assignment"],
-                                  checks=note, diff=text)))
+                                  checks=note, diff=text, before_css=css)))
 
 
 # Check before any Playwright action can auto-scroll a hidden overflow container.
@@ -100,11 +108,29 @@ def tracker(page):
             form.locator('input[type=date]').first.fill("2026-01-10")
         form.locator('button:not([type]),button[type=submit],input[type=submit]').first.click()
         page.get_by_text(name, exact=True).first.wait_for()
+    check_history(page)
     page.reload()
-    for name in ("SalaryQA", "FoodQA"):
+    check_history(page)
+
+
+def check_history(page):
+    for name, kind, amount in (("SalaryQA", "income", "100"), ("FoodQA", "expense", "25")):
         page.get_by_text(name, exact=True).first.wait_for()
+        rows = page.locator("tr").filter(has=page.get_by_text(name, exact=True))
+        if page.locator("table").count():
+            if rows.count() != 1 or not rows.first.is_visible():
+                raise ValueError(f"Expected one visible history row for {name}")
+            cells = rows.first.locator("td").all_inner_texts()
+            validate_row(cells, name, kind, amount)
     if not re.search(r'(?<![\d.])75(?:\.00)?(?![\d.])', page.locator("body").inner_text()):
-        raise ValueError("Expected visible net balance of 75 after reload")
+        raise ValueError("Expected visible net balance of 75")
+
+
+def validate_row(cells, name, kind, amount):
+    if (len(cells) < 4 or not cells[0].strip() or cells[1].strip() != name
+            or cells[2].strip().lower() != kind
+            or not re.search(r"(?<![\d.])" + amount + r"(?:\.00)?(?![\d.])", cells[3])):
+        raise ValueError(f"Expected Date, Description ({name}), Type ({kind}), Amount ({amount}) in order")
 
 
 def browser_check(folder, expense):
@@ -131,35 +157,34 @@ def browser_check(folder, expense):
         with sync_playwright() as pw:
             browser = pw.chromium.launch(executable_path=os.getenv("SWARM_CHROMIUM") or None,
                                          env=workers.env())
-            context = browser.new_context(service_workers="block")
-            context.route("**/*", serve)
-            context.route_web_socket("**/*", lambda ws: ws.close())
-            page = context.new_page()
-            page.set_default_timeout(5000)
-            page.on("pageerror", lambda e: errors.append("JavaScript exception: " + str(e)[:160]))
-            page.goto("https://swarm.invalid/index.html")
             for width, height in [(1440, 900), (390, 844)]:
-                page.set_viewport_size(dict(width=width, height=height))
-                if width == 390 and expense:
+                context = browser.new_context(service_workers="block", viewport=dict(width=width, height=height))
+                context.route("**/*", serve)
+                context.route_web_socket("**/*", lambda ws: ws.close())
+                page = context.new_page()
+                page.set_default_timeout(5000)
+                page.on("pageerror", lambda e: errors.append("JavaScript exception: " + str(e)[:160]))
+                page.goto("https://swarm.invalid/index.html")
+                if expense:
                     try:
-                        clipped = mobile_controls(page)
+                        clipped = mobile_controls(page) if width == 390 else None
+                        if not clipped:
+                            tracker(page)
+                            if width == 390:
+                                clipped = mobile_controls(page)
                         if clipped:
                             errors.append(clipped)
-                        else:
-                            tracker(page)
-                            clipped = mobile_controls(page)
-                            if clipped:
-                                errors.append(clipped)
                     except (Error, ValueError) as exc:
-                        errors.append("Income, expense or reload check failed: " + str(exc)[:200])
+                        errors.append(f"At {width}px income, expense or reload check failed: " + str(exc)[:200])
                 if not page.locator("body").inner_text().strip():
                     errors.append("Blank page")
                 if page.evaluate("document.documentElement.scrollWidth > innerWidth + 1"):
                     errors.append(f"Horizontal overflow at {width}px. Fix grid sizing and "
                                   "contain scrolling within the table, without clipping controls.")
                 image = folder / f"screen-{width}.png"
-                page.screenshot(path=str(image), animations="disabled")
+                page.screenshot(path=str(image), animations="disabled", full_page=expense)
                 images.append(image)
+                context.close()
             browser.close()
     except Error as exc:
         raise ValueError("Browser QA unavailable. Install Chromium or inspect setup: " + str(exc)[:240])
@@ -181,6 +206,10 @@ def final(api, state, suite):
         print("Codex reviewing integrated changes", flush=True)
         evidence = dict(goal=state["goal"], base=state["base"], checks=suite,
                         errors=errors, screenshots=len(images), expense_probe=bool(images and expense),
+                        probe_results=("At both 1440px and 390px in separate profiles, SalaryQA income 100 "
+                                       "and FoodQA expense 25 were submitted. Both names and 75 visible "
+                                       "before and after reload. Screenshots taken after reload."
+                                       if images and expense else None),
                         reports=[t["report"][:180] for t in state["tasks"][-10:]])
         prompt = ("Inspect git diff from base to HEAD selectively. Review attached screenshots "
                   "when present. Reject visible design defects or broken behavior. Syntax checks "
@@ -196,6 +225,8 @@ def revisions(api, state, feedback):
         for name in workers.targets(task):
             owners.setdefault(name, task)
     prompt = ('Turn the rejection into 1-3 specific corrective assignments. Use only listed paths. '
+              'Browser evidence and reloading at both widths are handled by the controller. '
+              'Do not create tests or expose functions solely to produce screenshots. '
               'Exactly one file per task. Cover all affected files. Never copy the entire verdict. '
               'Assign field names, persistent labels and value spans to HTML, FormData, value '
               'updates and dynamic row ordering to JS, responsive layout and spacing to CSS '
@@ -210,6 +241,11 @@ def revisions(api, state, feedback):
         if len(names) != 1 or any(workers.targets({"assignment": r[3]}) == names for r in result):
             raise ValueError("Expected one unique file per revision assignment")
         scope = f"Revision for {names[0]} only. Other files are read-only context."
+        if (names[0].endswith(".js") and "expense tracker" in state["goal"].lower()
+                and "loadTransactions" in feedback):
+            scope += (" Validate the entire saved value before accepting it. Distinguish a missing key "
+                      "from malformed JSON, a non-array or any invalid row. Preserve the original "
+                      "bytes and block writes until explicit recovery. Never silently filter rows.")
         if names[0].endswith(".css") and "390px" in feedback:
             scope += (" Check the 390px media query for implicit grid columns from desktop "
                       "spans or explicit placement. Reset child grid placement for one column. "

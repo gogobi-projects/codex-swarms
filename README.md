@@ -1,6 +1,8 @@
-# Codex Swarms v0.4.1
+# Codex Swarms v0.4.2
 
 Give a clean Git project a goal. Codex proposes up to three teams. One Gemini request per team creates up to three tasks each. Aider edits files using cloud models. The scheduler checks the results, commits them to a local swarm branch and records progress in SQLite. No automatic push or merge.
+
+Independent workers can start Gemini review as soon as each patch is ready, up to --jobs concurrent calls. Commits remain serialized. A reassigned task discards its stale result. Use --jobs 1 to reduce request bursts. CSS reviews include the pre-edit stylesheet for assigned files up to 12,000 characters so the reviewer can see shared selectors.
 
 ## Resuming a rejected build
 
@@ -60,7 +62,7 @@ Use `python $swarm status 1` for history. Normal resume preserves recovery count
 
 ## Browser checks
 
-For static apps with index.html in the root, Playwright loads tracked assets at a synthetic origin in a fresh Chromium context. It blocks external asset requests and checks blank pages, JS exceptions and horizontal overflow. Codex gets desktop and mobile viewport screenshots. Goals containing "expense tracker" also get a form test for income, expense, reload persistence and a visible net of 75. It assumes a standard form, select and number input. Custom controls, server apps and external dependencies can fail these checks. Other projects need their own functional suites. Browser automation is not a security sandbox. Review only trusted projects.
+For static apps with index.html in the root, Playwright loads tracked assets at a synthetic origin in a fresh Chromium context. It blocks external asset requests and checks blank pages, JS exceptions and horizontal overflow. Codex gets desktop and mobile viewport screenshots. Goals containing "expense tracker" get independent 1440px and 390px profiles, each with $100 income and $25 expense. Both names and a visible 75 are checked before and after reload. Table checks expect Date, Description, Type and Amount cells in that order. Codex receives full-page screenshots after reload. It assumes a standard form, select and number input. Custom controls, server apps and external dependencies can fail these checks. Other projects need their own functional suites. Browser automation is not a security sandbox. Review only trusted projects.
 
 Run the optional browser fixture from the controller folder after installing Chromium.
 

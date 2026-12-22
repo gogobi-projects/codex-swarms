@@ -47,6 +47,44 @@ class Gates(unittest.TestCase):
             else:
                 self.assertIsNone(result)
 
+    def test_css_context(self):
+        with patch("workers.read", return_value=b"input {width:100%}"), patch(
+                "quality.review_decision", return_value=(True, "ok")) as review:
+            quality.inspect_patch(Mock(), {}, dict(id=1, assignment="styles.css | dark"),
+                                  b"+input[type=date]{color-scheme:dark}", "ok")
+            self.assertIn("width:100%", review.call_args.args[1])
+
+    def test_history_cells(self):
+        row = ["Jan 10", "FoodQA", "Expense", "-$25.00"]
+        quality.validate_row(row, "FoodQA", "expense", "25")
+        for invalid in (row[::-1], row[:3]+["$125"], row[:2]+["Income", "$25"]):
+            with self.assertRaises(ValueError):
+                quality.validate_row(invalid, "FoodQA", "expense", "25")
+
+    def test_populated_screenshots(self):
+        try:
+            import playwright.sync_api
+        except ImportError:
+            self.skipTest("Playwright optional")
+        with patch("playwright.sync_api.sync_playwright") as launch, patch(
+                "workers.command", return_value=b"index.html"), patch(
+                "quality.mobile_controls", return_value=None), patch("quality.tracker") as tracker:
+            browser = launch.return_value.__enter__.return_value.chromium.launch.return_value
+            contexts = [Mock(), Mock()]
+            browser.new_context.side_effect = contexts
+            pages = [c.new_page.return_value for c in contexts]
+            events = []
+            tracker.side_effect = lambda page: events.append(("populate", page))
+            for page in pages:
+                page.evaluate.return_value = False
+                page.screenshot.side_effect = lambda p=page, **kw: events.append(("shot", p, kw["full_page"]))
+            images, errors = quality.browser_check(Path("."), True)
+            self.assertEqual(errors, [])
+            self.assertEqual([c.kwargs["viewport"]["width"] for c in browser.new_context.call_args_list],
+                             [1440, 390])
+            self.assertEqual(events, [("populate", pages[0]), ("shot", pages[0], True),
+                                      ("populate", pages[1]), ("shot", pages[1], True)])
+
     def test_scope(self):
         with patch("swarm.leader", return_value='{"tasks":["unrelated.js | edit"]}'), \
                 self.assertRaisesRegex(ValueError, "scope"):

@@ -63,6 +63,20 @@ class Integration(unittest.TestCase):
             self.assertEqual(revise.call_args.args[-1], "fix a")
             self.assertEqual(Path("a.py").read_text(), "x=2")
 
+    def test_parallel_reviews(self):
+        import threading
+        rendezvous = threading.Barrier(2, timeout=4)
+
+        def inspect(*args):
+            rendezvous.wait()
+            return True, "checked"
+
+        with patch("workers.edit", side_effect=lambda r,p,*a: (r/p[0]).write_text("x=1")), patch(
+                "quality.inspect_patch", side_effect=inspect):
+            workers.execute(self.db, self.args, swarm)
+        self.assertIsNone(swarm.pending(swarm.memory(self.db, 1)))
+        self.assertEqual(swarm.git("status", "--porcelain"), "")
+
     def test_parallel_retry(self):
         def edit(root, paths, prompt, route):
             path = root / paths[0]

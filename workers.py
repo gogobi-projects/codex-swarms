@@ -504,6 +504,16 @@ def execute(db, args, api):
         state = api.memory(db, mid)
 
 
+def reviewed_worker(base, state, job, args, api):
+    # Worker failures can be recovered. Review errors must instead pause integration.
+    import quality
+    try:
+        patch, note = worker(base, state, job, args)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        return exc
+    return patch, note, quality.inspect_patch(api, state, job, patch, note)
+
+
 def integrate(db, args, api, state, root, mid, head):
     import quality
     import recovery
@@ -524,7 +534,7 @@ def integrate(db, args, api, state, root, mid, head):
                 job = dict(task, reassign=len(previous) >= 4)
                 if previous:
                     job["brief"] += "\nPrevious blockers (historical context only): " + previous[-1][:400]
-                futures.append(executor.submit(worker, head, state, job, args))
+                futures.append(executor.submit(reviewed_worker, head, state, job, args, api))
             for task, future in zip(tasks, futures):
                 current = db.execute("SELECT assignment FROM tasks WHERE id=?", (task["id"],)).fetchone()
                 if current[0] != task["assignment"]:
@@ -532,10 +542,9 @@ def integrate(db, args, api, state, root, mid, head):
                     continue
                 patch, note, rows = b"", "", []
                 try:
-                    try:
-                        patch, note = future.result()
-                    except (ValueError, OSError, subprocess.SubprocessError) as exc:
-                        reason = str(exc)[:500]
+                    result = future.result()
+                    if isinstance(result, Exception):
+                        reason = str(result)[:500]
                         if any(k in reason.lower() for k in ("quota", "truncated twice", "http 401", "http 402", "http 403", "http 429")):
                             raise ValueError(reason)
                         if reason.endswith("No changes returned"):
@@ -559,7 +568,7 @@ def integrate(db, args, api, state, root, mid, head):
                                 reason = "No changes. Gemini found: " + why
                         ok = False
                     else:
-                        ok, reason = quality.inspect_patch(api, state, task, patch, note)
+                        patch, note, (ok, reason) = result
                     if not ok:
                         action, rows = recovery.handle(db, api, state, task, reason, patch, note)
                         if action == "pause":
