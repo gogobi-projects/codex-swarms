@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import swarm
+from test_blueprint import fixture
 import workers
 
 
@@ -32,7 +33,7 @@ class Integration(unittest.TestCase):
                      patch("quality.final", return_value=(True, "verified")),
                      patch("workers.urllib.request.urlopen", side_effect=AssertionError("Unexpected network request")),
                      patch("workers.shutil.which", return_value="aider"),
-                     patch("swarm.commander", return_value='{"teams":["lib","ui"]}'),
+                     patch("swarm.commander", return_value=fixture()),
                      patch("swarm.leader", side_effect=['{"tasks":["a.py | library"]}',
                                                        '{"tasks":["b.py | ui"]}'])):
             mock.start()
@@ -179,7 +180,8 @@ class Integration(unittest.TestCase):
             if task["id"] == 1 and len(attempts) == 1:
                 return False, "retry"
             return True, "ok"
-        with patch("workers.edit", side_effect=edit), patch("quality.inspect_patch",side_effect=review), patch(
+        with patch("swarm.commander",return_value=fixture((("a.py","style.css"),("b.py",)))), patch(
+                "workers.edit", side_effect=edit), patch("quality.inspect_patch",side_effect=review), patch(
                 "swarm.leader", side_effect=['{"tasks":["a.py | a","style.css | style"]}',
                                              '{"tasks":["b.py | b"]}']):
             workers.execute(self.db, self.args, swarm)
@@ -392,7 +394,7 @@ class Integration(unittest.TestCase):
                 patch("workers.direct_edit", side_effect=lambda r,p,*a: (r/p[0]).write_text("x=1")), \
                 patch("quality.inspect_patch", side_effect=inspect), \
                 patch("swarm.leader", side_effect=[plan,'{"tasks":["b.py | ui"]}',plan,plan,plan]), \
-                patch("swarm.commander", side_effect=['{"teams":["lib","ui"]}',plan]) as codex:
+                patch("swarm.commander", side_effect=[fixture(),plan]) as codex:
             with self.assertRaisesRegex(ValueError,"paused"):
                 workers.execute(self.db, self.args, swarm)
             self.assertEqual(codex.call_count, 1)
@@ -420,7 +422,7 @@ class Integration(unittest.TestCase):
                 patch("workers.direct_edit", side_effect=lambda r,p,*a: (r/p[0]).write_text(f"x={next(versions)}")), \
                 patch("quality.inspect_patch", side_effect=inspect), \
                 patch("swarm.leader", side_effect=[plan,'{"tasks":["b.py | ui"]}',plan,plan,plan]), \
-                patch("swarm.commander", side_effect=['{"teams":["lib","ui"]}',plan]) as codex:
+                patch("swarm.commander", side_effect=[fixture(),plan]) as codex:
             with self.assertRaisesRegex(ValueError,"paused"):
                 workers.execute(self.db, self.args, swarm)
             self.assertEqual(codex.call_count, 2)

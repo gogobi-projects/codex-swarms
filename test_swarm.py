@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import swarm
+from test_blueprint import fixture
 
 
 class Workflow(unittest.TestCase):
@@ -22,12 +23,21 @@ class Workflow(unittest.TestCase):
         swarm.initialize(self.db)
 
     def mission(self):
-        with patch("swarm.commander", return_value='{"teams":["API","UI"]}'), \
-                patch("swarm.leader", side_effect=['{"tasks":["endpoint"]}',
-                                                   '{"tasks":["button"]}']) as lead:
+        with patch("swarm.commander", return_value=fixture()), \
+                patch("swarm.leader", side_effect=['{"tasks":["a.py | endpoint"]}',
+                                                   '{"tasks":["b.py | button"]}']) as lead:
             mid = swarm.plan(self.db, "add search", "abc")
             self.assertIn("endpoint", lead.call_args.args[0])
             return mid
+
+    def test_plan_corrects_bad_commander_and_leader_responses(self):
+        with patch("swarm.commander", side_effect=["{}", fixture()]) as commander, patch(
+                "swarm.leader", side_effect=['{"tasks":["b.py | wrong"]}',
+                    '{"tasks":["a.py | correct"]}', '{"tasks":["b.py | second"]}']) as lead:
+            mid = swarm.plan(self.db, "build", "abc")
+        self.assertEqual(commander.call_count, 2)
+        self.assertEqual(lead.call_count, 3)
+        self.assertEqual(len(swarm.memory(self.db, mid)["tasks"]), 2)
 
     def test_restart_and_review(self):
         mid = self.mission()
@@ -54,8 +64,8 @@ class Workflow(unittest.TestCase):
             swarm.report(self.db, mid, 1, "duplicate")
 
     def test_invalid_plan_is_atomic(self):
-        with patch("swarm.commander", return_value='{"teams":["a","b"]}'), \
-                patch("swarm.leader", side_effect=['{"tasks":["ok"]}', '{"tasks":[]}']):
+        with patch("swarm.commander", return_value=fixture()), \
+                patch("swarm.leader", side_effect=['{"tasks":["a.py | ok"]}', '{"tasks":[]}', '{"tasks":[]}']):
             with self.assertRaises(ValueError):
                 swarm.plan(self.db, "goal", "abc")
         self.assertEqual(self.db.execute("SELECT count(*) FROM missions").fetchone()[0], 0)
@@ -95,9 +105,9 @@ class Workflow(unittest.TestCase):
             wait.assert_called_once_with(2)
 
     def test_resume_planning(self):
-        with patch("swarm.commander", return_value='{"teams":["a","b"]}') as codex, \
-                patch("swarm.leader", side_effect=['{"tasks":["one"]}', ValueError("busy"),
-                                                  '{"tasks":["two"]}']) as lead:
+        with patch("swarm.commander", return_value=fixture()) as codex, \
+                patch("swarm.leader", side_effect=['{"tasks":["a.py | one"]}', ValueError("busy"),
+                                                  '{"tasks":["b.py | two"]}']) as lead:
             with self.assertRaises(ValueError):
                 swarm.plan(self.db, "goal", "abc")
             mid = swarm.plan(self.db, "goal", "abc")

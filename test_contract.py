@@ -12,6 +12,7 @@ import acceptance
 import benchmark
 import quality
 import swarm
+from test_blueprint import fixture
 import swarm_metrics as metrics
 import workers
 
@@ -78,13 +79,15 @@ class ContractTests(unittest.TestCase):
         db.row_factory = sqlite3.Row
         swarm.initialize(db)
         spec = dict(criteria=["save after edit"])
-        with patch("swarm.commander",return_value='{"teams":["original brief"]}'), patch(
+        with patch("swarm.commander",return_value=fixture((("app.js",),),["original brief"])), patch(
                 "swarm.leader",return_value='{"tasks":["app.js | save"]}'):
             mid = swarm.plan(db,"demo","base",spec)
         spec["criteria"].clear()
         db.execute("UPDATE tasks SET brief='retry'")
-        self.assertEqual(swarm.memory(db,mid)["contract"],
-                         {"criteria":["save after edit"],"briefs":["original brief"]})
+        contract = swarm.memory(db,mid)["contract"]
+        self.assertEqual(contract["criteria"], ["save after edit"])
+        self.assertEqual(contract["briefs"], ["original brief"])
+        self.assertEqual(contract["blueprint"]["files"][0]["path"], "app.js")
 
     def test_benchmark_flow_offline(self):
         tmp = tempfile.TemporaryDirectory()
@@ -115,18 +118,24 @@ class ContractTests(unittest.TestCase):
             if name=="app.js":
                 return {name:[["let score=1;","let score=0;"]]} if files[name] else {name:"let score=1;"}
             return {name:"<p>fixture</p>" if name=="index.html" else "body {color:black}"}
-        def browser(folder,expense,recovery,steps):
+        def browser(folder,expense,recovery,steps,layout):
+            self.assertEqual(layout, benchmark.SPEC["layout"])
             self.assertEqual(steps,benchmark.SPEC["steps"])
             if "score=1" in Path("app.js").read_text():
                 return [],["Acceptance step 1 failed"]
             return [1,2],[]
         with patch.dict(os.environ, SWARM_DIRECT="1",OPENROUTER_API_KEY="offline",
                 GEMINI_API_KEY="offline",GEMINI_MODEL="fake"), patch("swarm.leader",side_effect=lead), patch(
-                "swarm.commander",side_effect=['{"teams":["interface","logic"]}',verdict]) as codex, patch(
+                "swarm.commander",side_effect=[fixture((("index.html","styles.css"),("app.js",))), verdict,
+                json.dumps(dict(approved=True,feedback="ok",visual=dict(desktop=json.loads(verdict),
+                mobile=json.loads(verdict))))]) as codex, patch(
                 "workers.request_file",side_effect=edit), patch("quality.browser_check",side_effect=browser) as check:
             workers.execute(db,args,swarm)
+        records = db.execute("SELECT outcome,timing FROM performance ORDER BY seq").fetchall()
+        self.assertEqual([r[0] for r in records], ["approved"] * 3)
+        self.assertIn("seconds",json.loads(records[0][1]))
         self.assertEqual(check.call_count,2)
-        self.assertEqual(codex.call_count,2)
+        self.assertEqual(codex.call_count,3)
         self.assertIn("frozen_acceptance",codex.call_args.args[0])
         self.assertTrue(swarm.memory(db,1)["verdict"].startswith("APPROVED"))
         self.assertEqual(swarm.git("rev-list","--count","main..HEAD"),"3")

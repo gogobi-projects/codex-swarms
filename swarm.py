@@ -60,6 +60,7 @@ def leader(prompt, *, review=False, stage="Gemini leader"):
                     {"x-goog-api-key":key, "Content-Type":"application/json"})
                 with urllib.request.urlopen(request, timeout=metrics.timeout(120)) as response:
                     result = json.load(response)
+                row["model"] = model
                 metrics.gemini(row, result)
                 metrics.account(ticket, row)
                 candidate = result["candidates"][0]
@@ -94,6 +95,8 @@ def parse(raw, field, limit):
 
 def initialize(db):
     db.executescript("""
+    CREATE TABLE IF NOT EXISTS performance(
+        seq INTEGER PRIMARY KEY, mission INTEGER, task INTEGER, outcome TEXT, timing TEXT);
     CREATE TABLE IF NOT EXISTS contracts(mission INTEGER PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS missions(
       id INTEGER PRIMARY KEY, goal TEXT, base TEXT, verdict TEXT);
@@ -104,46 +107,63 @@ def initialize(db):
 
 
 def plan(db, goal, base, spec=None):
+    import blueprint
     spec = spec or {}
-    frozen = json.dumps(spec, sort_keys=True)
-    key = goal if not spec else json.dumps([goal, frozen])
-    if not goal.strip():
-        raise ValueError("Give a specific goal.")
+    key = json.dumps(["v0.7", goal, spec], sort_keys=True)
     db.execute("CREATE TABLE IF NOT EXISTS drafts(goal TEXT, base TEXT, teams TEXT, "
                "rows_json TEXT, PRIMARY KEY(goal,base))")
     draft = db.execute("SELECT teams,rows_json FROM drafts WHERE goal=? AND base=?",
                        (key, base)).fetchone()
     if draft:
-        teams, rows = map(json.loads, draft)
-        print("Reusing saved planning progress.", flush=True)
+        master, rows = map(json.loads, draft)
+        print("Reusing saved commander specification.", flush=True)
     else:
-        raw = commander('Respect these fixed acceptance requirements. Only add observable criteria '
-                        'necessary for the goal. Use the exact team count if provided. ' + frozen +
-                        'Inspect this project. Divide the goal into 1-3 ordered workstreams. '
-                        'Include testable acceptance criteria, file paths, shared design and interface contracts in each brief. Return only JSON '
-                        '{"teams":["brief"]}. Never include secrets. Goal: ' + goal)
-        teams = parse(raw, "teams", 3)
+        prompt = blueprint.command(goal, spec)
+        for attempt in range(2):
+            raw = commander(prompt)
+            try:
+                master = blueprint.decode(raw, spec)
+                break
+            except ValueError as exc:
+                if attempt:
+                    raise
+                prompt += "\nReturn the complete corrected plan. Validation error: " + str(exc)[:300]
         rows = []
-        acceptance.validate_teams(spec, teams, rows)
         with db:
-            db.execute("INSERT INTO drafts VALUES(?,?,?,?)", (key, base, json.dumps(teams), "[]"))
+            db.execute("INSERT INTO drafts VALUES(?,?,?,?)", (key, base, json.dumps(master), "[]"))
+    teams = master["teams"]
+    print("Commander specification saved:", len(master["files"]), "files,", len(teams), "teams", flush=True)
     for i, brief in enumerate(teams, 1):
         if any(row[0] == i for row in rows):
             continue
-        context = dict(goal=goal, acceptance=spec, teams=teams, your_team=i, prior_assignments=[(team, job) for team, _, job in rows])
-        raw = leader('Lead the numbered team (1-based). For your team only create 1-3 '
-                     'ordered development assignments with tests. Each assignment MUST start with a comma-separated list of 1-5 editable project-relative file paths followed by | then instructions. Example: src/app.py,tests/test_app.py | Add search. Keep teams independent with disjoint files. Estimate needed output before dispatch. Group related small changes. Split large changes by responsibility to target under 1500 output tokens per task. Avoid duplicate '
-                     'work. Return only JSON {"tasks":["file.py | assignment"]}. Context: ' +
-                     json.dumps(context))
-        rows.extend((i, brief, task) for task in parse(raw, "tasks", 3))
-        acceptance.validate_teams(spec, teams, rows)
+        context = dict(goal=goal, acceptance=spec, blueprint=master, your_team=i,
+                       prior_assignments=[(team, job) for team, _, job in rows])
+        prompt = ('As technical lead, translate the fixed commander specification into 1-3 '
+                  'precise implementation assignments for your 1-based team. Include local '
+                  'responsibilities, exact interfaces and observable pass conditions. For UI files '
+                  'specify exact tokens and placement. Assign every file your team owns exactly '
+                  'once. No new files or cross-team edits. Group related files where practical. '
+                  'The controller runs the acceptance tests. Return only JSON '
+                  '{"tasks":["file.ext | concrete instructions"]}. Use comma-separated paths '
+                  'before the bar for grouped files. Context: ' + json.dumps(context))
+        for attempt in range(2):
+            raw = leader(prompt)
+            try:
+                jobs = parse(raw, "tasks", 3)
+                blueprint.assignments(master, i, jobs)
+                break
+            except ValueError as exc:
+                if attempt:
+                    raise
+                prompt += "\nCorrect the assignment list. Validation error: " + str(exc)[:300]
+        rows.extend((i, brief, task) for task in jobs)
         with db:
             db.execute("UPDATE drafts SET rows_json=? WHERE goal=? AND base=?",
                        (json.dumps(rows), key, base))
     with db:
         db.execute("DELETE FROM drafts WHERE goal=? AND base=?", (key, base))
         mid = db.execute("INSERT INTO missions(goal,base) VALUES(?,?)", (goal, base)).lastrowid
-        db.execute("INSERT INTO contracts VALUES(?,?)", (mid, json.dumps(dict(spec, briefs=teams))))
+        db.execute("INSERT INTO contracts VALUES(?,?)", (mid, json.dumps(dict(spec, briefs=teams, blueprint=master))))
         db.executemany("INSERT INTO tasks(mission,team,brief,assignment) VALUES(?,?,?,?)",
                        [(mid, *row) for row in rows])
     return mid
@@ -279,6 +299,8 @@ def main():
         import recovery
         state = memory(db, args.mission)
         state["recovery"] = recovery.history(db, args.mission)
+        state["performance"] = [dict(task=r[0],outcome=r[1],**json.loads(r[2])) for r in db.execute(
+            "SELECT task,outcome,timing FROM performance WHERE mission=? ORDER BY seq", (args.mission,))]
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_reviews'").fetchone():
             state["saved_candidates"] = [r[0] for r in db.execute(
                 "SELECT task FROM pending_reviews JOIN tasks ON task=tasks.id WHERE mission=?",

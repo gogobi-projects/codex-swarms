@@ -11,14 +11,27 @@ def load(path):
     if len(raw) > 12000:
         raise ValueError("Acceptance file exceeds 12000 characters")
     spec = json.loads(raw)
-    if not isinstance(spec, dict) or set(spec) - {"criteria", "steps", "teams"}:
-        raise ValueError("Expected criteria, optional steps and optional teams")
+    if not isinstance(spec, dict) or set(spec) - {"criteria", "steps", "teams", "layout", "owners"}:
+        raise ValueError("Expected criteria and optional steps, teams, layout, owners")
     items = spec.get("criteria")
     if not isinstance(items, list) or not 1 <= len(items) <= 12 or not all(
             isinstance(s, str) and 0 < len(s.strip()) <= 500 for s in items):
         raise ValueError("Expected 1-12 specific acceptance criteria")
     if "teams" in spec and (type(spec["teams"]) is not int or not 1 <= spec["teams"] <= 3):
         raise ValueError("Expected 1-3 teams")
+    owners = spec.get("owners", {})
+    if not isinstance(owners, dict) or (owners and ("teams" not in spec or
+            any(type(team) is not int for team in owners.values()) or
+            set(owners.values()) != set(range(1,spec["teams"]+1)))):
+        raise ValueError("Owners must cover each numbered team")
+    layout = spec.get("layout", [])
+    if not isinstance(layout,list) or len(layout)>24:
+        raise ValueError("Expected up to 24 layout checks")
+    for rule in layout:
+        if (not isinstance(rule, list) or len(rule)!=3 or rule[0] not in ("center","target","font")
+                or not isinstance(rule[1],str) or not re.fullmatch(r"#[a-zA-Z][\w-]*",rule[1])
+                or type(rule[2]) is not int or not 1 <= rule[2] <= 500):
+            raise ValueError("Expected layout check, #id and pixel limit")
     steps = spec.get("steps", [])
     if not isinstance(steps, list) or len(steps) > 40:
         raise ValueError("Expected up to 40 browser steps")
@@ -67,3 +80,27 @@ def validate_teams(contract, teams, rows):
         for path in workers.targets({"assignment":assignment}):
             if owners.setdefault(path.casefold(), team) != team:
                 raise ValueError(f"Teams cannot share editable path {path}")
+
+
+def layout_errors(page, rules, width):
+    errors = []
+    for check, selector, pixels in rules:
+        element = page.locator(selector)
+        if element.count() != 1 or not element.is_visible():
+            errors.append(f"{selector} must be unique and visible")
+            continue
+        box = element.bounding_box()
+        if not box:
+            errors.append(f"{selector} has no visible area")
+            continue
+        if check == "center":
+            delta = abs(box["x"] + box["width"]/2 - width/2)
+            if delta > pixels:
+                errors.append(f"{selector} is {delta:.0f}px off center, maximum {pixels}px")
+        elif check == "target" and min(box["width"], box["height"]) < pixels:
+            errors.append(f"{selector} target {box['width']:.0f}x{box['height']:.0f}, minimum {pixels}px on both axes")
+        elif check == "font":
+            size = element.evaluate("e => parseFloat(getComputedStyle(e).fontSize)")
+            if size < pixels:
+                errors.append(f"{selector} font {size:g}px, minimum {pixels}px")
+    return [f"Layout at {width}px: " + "; ".join(errors)] if errors else []

@@ -10,6 +10,7 @@ import tempfile
 import uuid
 import urllib.request
 import swarm_metrics as metrics
+import blueprint
 import urllib.error
 
 
@@ -359,7 +360,8 @@ def edit(root, paths, prompt, route):
                 "--no-git", "--no-auto-lint", "--no-auto-test", "--no-suggest-shell-commands",
                 "--no-analytics", "--no-check-update", "--no-stream", "--yes-always",
                 "--config", str(empty), "--env-file", str(empty), "--message-file", str(msg), *paths]
-        with metrics.reservation(0), metrics.measure("Aider CLI"):
+        with metrics.reservation(0), metrics.measure("Aider CLI") as row:
+            row["model"] = model
             proc = subprocess.run(args, cwd=box, env={**env(), "PYTHONUTF8": "1", key: os.environ[key]},
                               capture_output=True, stdin=subprocess.DEVNULL, timeout=metrics.timeout(300))
         if proc.returncode:
@@ -411,13 +413,18 @@ def generate(base, state, task, args):
     for previous in state["tasks"]:
         if previous["report"]:
             for name in targets(previous):
+                if state.get("contract", {}).get("blueprint"):
+                    # For a planned UI share markup with CSS/JS and scripts with their tests.
+                    if not ((name.endswith(".html") and any(p.endswith((".css",".js")) for p in paths))
+                            or (name.endswith(".js") and any("test" in p.lower() for p in paths))):
+                        continue
                 if name not in paths and name not in related and name.endswith((".html", ".css", ".js")):
                     source = read(Path.cwd(), name).decode()
                     if name.endswith(".html") and any(p.endswith(".css") for p in paths) and len(source) <= 6000:
                         related[name] = source
                     else:
                         related[name] = excerpt(source, task["assignment"])
-    prompt = json.dumps(dict(related_read_only=dict(list(related.items())[:3]), goal_context_only=state["goal"], acceptance=state.get("contract", {}), team=task["brief"], task=task["assignment"],
+    prompt = json.dumps(dict(related_read_only=dict(list(related.items())[:3]), goal_context_only=state["goal"], acceptance=blueprint.context(state,task), team=task["brief"], task=task["assignment"],
                              previous=history)) + "\nImplement only the task for the editable files. Use related files solely for matching IDs and interfaces. Never run commands."
     pool = routes(args)
     if task.get("reassign"):
@@ -618,6 +625,28 @@ def reviewed_worker(base, state, job, args, api):
     return patch, note, quality.inspect_patch(api, state, job, patch, note)
 
 
+def timed_worker(base, state, job, args, api):
+    with metrics.track(job):
+        return reviewed_worker(base, state, job, args, api)
+
+
+def record_timing(db, mid, job, future):
+    timing = job.pop("_timing", None)
+    if timing is None:
+        return
+    if future.exception() is not None:
+        outcome = type(future.exception()).__name__
+    else:
+        result = future.result()
+        if isinstance(result, Exception):
+            outcome = "no-edit" if str(result).endswith("No changes returned") else "worker-error"
+        else:
+            decision = result[2]
+            outcome = "repeat" if decision is None else ("approved" if decision[0] else "rejected")
+    db.execute("INSERT INTO performance(mission,task,outcome,timing) VALUES(?,?,?,?)",
+               (mid,job["id"],outcome,json.dumps(timing)))
+
+
 def integrate(db, args, api, state, root, mid, head):
     import quality
     import recovery
@@ -646,7 +675,7 @@ def integrate(db, args, api, state, root, mid, head):
                                      (task["id"],)).fetchone()
                     if row and row[0] == head and row[1] == task["assignment"]:
                         job["_saved"] = json.loads(row[2])
-                    future = executor.submit(reviewed_worker, head, state, job, args, api)
+                    future = executor.submit(timed_worker, head, state, job, args, api)
                     active[future] = (task, job)
                 if not active:
                     blocked = [t["id"] for t in state["tasks"] if t["report"] is None]
@@ -658,6 +687,7 @@ def integrate(db, args, api, state, root, mid, head):
                 task, job = active.pop(future)
                 processing = job
                 with db:
+                    record_timing(db, mid, job, future)
                     db.execute("DELETE FROM pending_reviews WHERE task=?", (task["id"],))
                 current = db.execute("SELECT assignment FROM tasks WHERE id=?", (task["id"],)).fetchone()
                 if current[0] != task["assignment"]:
@@ -677,7 +707,7 @@ def integrate(db, args, api, state, root, mid, head):
                                     "Verify every assigned requirement against the current files. "
                                     "Approve only if already implemented, citing concrete code evidence. "
                                     "Reject if uncertain. " + quality.FORMAT +
-                                    json.dumps(dict(assignment=task["assignment"], files=existing)))
+                                    json.dumps(dict(assignment=task["assignment"], files=existing, requirements=blueprint.context(state,task))))
                                 if satisfied:
                                     check(root, targets(task), args.test)
                                     if api.git("rev-parse", "HEAD") != head or api.git("status", "--porcelain"):
@@ -740,6 +770,8 @@ def integrate(db, args, api, state, root, mid, head):
         # and assignment still match. No approval is stored or inferred.
         pending = [job for _, job in active.values()] + [processing]
         with db:
+            for future, (_, job) in active.items():
+                record_timing(db, mid, job, future)
             for job in pending:
                 if not job or not job.get("_candidate") or job["_base"] != head:
                     continue

@@ -9,6 +9,19 @@ import uuid
 _lock = threading.Lock()
 _path = None
 _run = None
+_local = threading.local()
+
+
+@contextmanager
+def track(job):
+    _local.calls = []
+    start_time = monotonic()
+    try:
+        yield
+    finally:
+        job["_timing"] = {"seconds":round(monotonic()-start_time, 3), "calls":_local.calls}
+        del _local.calls
+
 
 
 def start(folder):
@@ -29,6 +42,8 @@ def measure(stage):
         raise
     finally:
         row["seconds"] = round(monotonic() - start_time, 2)
+        if hasattr(_local,"calls") and stage in {"OpenRouter worker","Flash worker","Aider CLI","Gemini review"}:
+            _local.calls.append(dict(row))
         if _path is not None:
             with _lock:
                 try:

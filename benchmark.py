@@ -14,7 +14,14 @@ GOAL = ("Build Match Point, a responsive, accessible two-player scoreboard. "
         "Include a deferred app.js script and link styles.css. The controller runs the acceptance tests.")
 SPEC = {
     "teams": 2,
+    "owners": {"index.html":1, "styles.css":1, "app.js":2},
+    "layout": [["center","#reset",20], ["font","#home",56], ["font","#away",56]] +
+              [["target", "#"+name, 44] for name in
+               ("home-plus","home-minus","away-plus","away-minus","reset")],
     "criteria": [
+        "Design a cohesive sports scoreboard. Center Reset directly below the score panels "
+        "within 20px of viewport center. Use 44px minimum controls and 56px minimum score type. "
+        "Use distinct accessible team accents, clear labels and a deliberate spacing scale.",
         "Use numeric-only #home and #away score displays. Both start at 0.",
         "Use labelled buttons #home-plus, #away-plus, #home-minus, #away-minus. Scores never go below 0.",
         "Persist both scores in localStorage. #reset immediately resets both scores and the saved state.",

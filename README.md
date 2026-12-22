@@ -1,6 +1,8 @@
-# Codex Swarms v0.6.1
+# Codex Swarms v0.7.0
 
-Give a clean Git project a goal. Codex proposes up to three teams. One Gemini request per team creates up to three tasks each. Aider edits files using cloud models. The scheduler checks the results, commits them to a local swarm branch and records progress in SQLite. No automatic push or merge.
+Start with a clean Git project and a goal. Codex specifies the architecture, team responsibilities, file owners, shared interfaces, decisions and acceptance checks. For web interfaces it also defines the visual direction, colors, typography, layout and responsive behavior. Gemini divides each team's work into up to three assignments. The scheduler checks file coverage and ownership before dispatch, then checks and commits worker changes on a local swarm branch. No automatic push or merge.
+
+New missions keep the original plan in SQLite. Run `python $swarm status 1` to inspect the plan, assignments, recovery history and worker timings. Workers receive the shared interfaces, checks and their file responsibilities. UI files also get the design and layout rules. Existing missions retain their original contracts. A malformed plan or assignment list gets one correction attempt within budget.
 
 Independent workers can start Gemini review as soon as each patch is ready, up to --jobs concurrent calls. Commits remain serialized. A reassigned task discards its stale result. Use --jobs 1 to reduce request bursts. CSS reviews include the pre-edit stylesheet for assigned files up to 12,000 characters so the reviewer can see shared selectors.
 
@@ -18,7 +20,7 @@ Run `python "$HOME\Documents\codex-swarms\benchmark.py"` in PowerShell to create
 
 Codex plans two teams. Gemini assigns and reviews the work. Direct OpenRouter free workers build the scoreboard. The optional --fast flag uses Flash-Lite for edits and skips OpenRouter. The benchmark uses two simultaneous jobs, two correction rounds, up to 24 model calls, 48,000 direct API output tokens and a 300-second dispatch deadline. Each invocation starts a new project. To continue a paused project, enter the printed directory and use the normal resume command with the same worker settings.
 
-The benchmark checks a new profile at 390px and 1440px. Each profile runs 25 actions and assertions including increment, decrement, zero floor, reload and reset. Browser failures return for correction before Codex review. Approval requires all checks, evidence of commits from both teams, and a positive Codex verdict. A failed live run counts as a failed benchmark. Simulated tests do not establish live model performance.
+The benchmark checks a new profile at 390px and 1440px. Each profile runs 25 actions and assertions including increment, decrement, zero floor, reload and reset. Each width also gets eight layout checks. Reset must be within 20px of the horizontal center, all five controls must be at least 44px on each axis, and both scores must use at least 56px type. Codex must separately approve the desktop and phone screenshots against the saved design. Browser failures return for correction before Codex review. Approval requires all checks, evidence of commits from both teams, and a positive Codex verdict. A failed live run counts as a failed benchmark. Simulated tests do not establish live model performance.
 
 ## Freeze acceptance criteria before work
 
@@ -30,11 +32,13 @@ Example for a static site with a root index.html
 {
   "criteria": ["Increment by one and preserve the value on reload."],
   "teams": 2,
+  "owners": {"index.html": 1, "styles.css": 1, "app.js": 2},
+  "layout": [["target", "#plus", 44], ["font", "#count", 56]],
   "steps": [["text", "#count", "0"], ["click", "#plus"], ["reload"], ["text", "#count", "1"]]
 }
 ```
 
-Teams and steps are optional. A team count requires disjoint initial file ownership and matching contributions. Steps accept click, fill, text and reload. Use simple #id selectors, strings for inputs and exact visible text. Explicit steps replace the built-in expense tracker probe. No executable code is accepted in the file. Requirements and test values are sent to providers. Do not include private data. Use ordinary --test node or --test python for Docker tests.
+Only criteria are required. Optional owners map every editable path to a team number starting at 1 and require teams. Layout rules accept center (maximum horizontal offset from viewport center), target (minimum width and height) or font (minimum size), a simple #id and an integer pixel limit. A team count requires disjoint initial file ownership and matching contributions. Steps accept click, fill, text and reload. Use simple #id selectors, strings for inputs and exact visible text. Explicit steps replace the built-in expense tracker probe. No executable code is accepted in the file. Requirements and test values are sent to providers. Do not include private data. Use ordinary --test node or --test python for Docker tests.
 
 ## Run limits
 
@@ -80,7 +84,7 @@ The expense tracker probe checks the fourth column against the viewport and clip
 
 ## Resuming a rejected build
 
-With correction rounds available and no pending tasks, resume uses the saved rejection for the current commit to schedule the first correction immediately. Use --rounds 0 to request a fresh inspection instead. Browser failures return directly for correction. Codex must still approve the passing build. The expense tracker check measures form controls against the phone viewport and clipping ancestors before interaction and after reload. CSS workers can see related HTML in full up to 6,000 characters.
+With correction rounds available and no pending tasks, resume uses the saved rejection for the current commit to schedule the first correction immediately. Use --rounds 0 to request a fresh inspection instead. Each width also gets eight layout checks. Reset must be within 20px of the horizontal center, all five controls must be at least 44px on each axis, and both scores must use at least 56px type. Codex must separately approve the desktop and phone screenshots against the saved design. Browser failures return directly for correction. Codex must still approve the passing build. The expense tracker check measures form controls against the phone viewport and clipping ancestors before interaction and after reload. CSS workers can see related HTML in full up to 6,000 characters.
 
 For small existing files (up to 24 KB combined), a direct worker reporting no changes goes straight to Gemini verification. A failed verification still requires correction.
 
