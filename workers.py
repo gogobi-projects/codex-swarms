@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 9077)
-Total output lines: 702
-
 """Bounded Aider workers. Only the scheduler writes SQLite or integrates patches."""
 import concurrent.futures
 import json
@@ -369,7 +366,17 @@ def edit(root, paths, prompt, route):
             raise aider_failure(proc)
         for name, raw in changes.items():
             if not raw.strip():
-                raise Adapter…77 tokens truncated…rpt(source, assignment, limit=1600):
+                raise AdapterError("Aider left an assigned file empty")
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_bytes(raw)
+
+
+def worker(base, state, task, args):
+    with metrics.measure(f"Task {task['id']} worker"):
+        return generate(base, state, task, args)
+
+
+def excerpt(source, assignment, limit=1600):
     """Prefer matching lines and nearby interfaces, keeping the editable source intact."""
     if len(source) <= limit:
         return source
