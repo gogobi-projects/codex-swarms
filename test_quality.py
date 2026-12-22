@@ -194,6 +194,30 @@ class Gates(unittest.TestCase):
         quality.check_history(page, recovered=True)
         page.get_by_text.assert_any_call("RecoveryQA", exact=True)
 
+    def test_multifile_revision(self):
+        owners = {"a.py": 1, "b.py": 2}
+        result = quality.group_corrections(["a.py,b.py | interface", "a.py | interface",
+                                            "b.py | validation"], owners)
+        self.assertEqual(result, {"a.py":"a.py | interface", "b.py":"b.py | interface\nvalidation"})
+        with self.assertRaisesRegex(ValueError, "scope"):
+            quality.group_corrections(["a.py | fix", "a.py,c.py | more"], owners)
+        with self.assertRaisesRegex(ValueError, "three distinct"):
+            quality.group_corrections(["a,b,c,d | fix"], dict.fromkeys("abcd"))
+
+    def test_combined_storage_rejection(self):
+        state = dict(id=1, goal="expense tracker", tasks=[
+            dict(team=1, assignment="app.js | " + quality.STORAGE_FIX)])
+        feedback = ("Three functional blockers in app.js. (1) storage retry isCorrupted "
+                    "(2) atomic writes (3) safe cents. Provide team evidence.")
+        with patch("swarm.leader", return_value='{"tasks":["app.js | retry","app.js | atomic writes",'
+                   '"app.js | safe cents"]}') as lead:
+            rows = quality.revisions(swarm, state, feedback)
+        lead.assert_called_once()
+        self.assertEqual(len(rows), 1)
+        self.assertIn("safe cents", rows[0][3])
+        self.assertIn("atomic writes", rows[0][3])
+        self.assertIn(feedback, rows[0][2])
+
     def test_scope(self):
         with patch("swarm.leader", return_value='{"tasks":["unrelated.js | edit"]}'), \
                 self.assertRaisesRegex(ValueError, "scope"):

@@ -317,6 +317,33 @@ def browser_check(folder, expense, recovery=False):
     return images, errors[:6]
 
 
+def team_evidence(api, state):
+    """Match task reports to actual commits in this mission's branch history."""
+    if not state["tasks"]:
+        return {}
+    history = api.git("log", "--format=%H %s", state["base"] + "..HEAD")
+    commits = set(history.splitlines())
+    teams = {}
+    for task in state["tasks"]:
+        report = task["report"] or ""
+        team = teams.setdefault(task["team"], dict(contributions=[], unconfirmed=[]))
+        sha = report.rpartition(" ")[2]
+        label = f"Swarm {state['id']} task {task['id']}"
+        if (report.startswith("Already satisfied:") or not re.fullmatch("[a-f0-9]{40,64}", sha)
+                or f"{sha} {label}" not in commits):
+            team["unconfirmed"].append(task["id"])
+            continue
+        team["contributions"].append(dict(task=task["id"], commit=sha[:12],
+                                         assignment=task["assignment"][:180]))
+    # Include early assignments even when review rounds dominate the recent reports.
+    for team in teams.values():
+        items = team["contributions"]
+        team["commit_count"] = len(items)
+        if len(items) > 6:
+            team["contributions"] = items[:4] + items[-2:]
+    return teams
+
+
 def final(api, state, suite):
     with tempfile.TemporaryDirectory() as tmp:
         images, errors = [], []
@@ -340,9 +367,12 @@ def final(api, state, suite):
                         storage_recovery=("Blocked localStorage on desktop. Restored access and clicked "
                                           "Retry. After adding $10 income and reloading, all three entries "
                                           "and 85 were visible." if recovery and images else None),
+                        teams=team_evidence(api, state),
                         reports=[t["report"][:180] for t in state["tasks"][-10:]])
         prompt = ("Inspect git diff from base to HEAD selectively. Review attached screenshots "
-                  "when present. Report all material blockers together. Distinguish optional "
+                  "when present. Teams are scheduler workstreams. Their contribution samples "
+                  "match task reports to Git commits. Verify with git show as needed. "
+                  "Report all material blockers together. Distinguish optional "
                   "enhancements from defects. Reject for unmet requirements, regressions, data "
                   "loss risks or concrete usability failures. Syntax checks "
                   "alone do not prove functionality. Do not edit or run project code. " +
@@ -361,6 +391,27 @@ def layout_only(feedback):
     return bool(visual and not other)
 
 
+def group_corrections(assignments, owners):
+    """Validate the entire plan before dispatch. One writer per owned path."""
+    grouped = {}
+    for assignment in assignments:
+        paths = workers.targets({"assignment": assignment})
+        if not set(paths) <= owners.keys():
+            raise ValueError("Revision exceeds the original file scope")
+        instruction = assignment.partition("|")[2].strip()
+        for path in paths:
+            instructions = grouped.setdefault(path, [])
+            if instruction not in instructions:
+                instructions.append(instruction)
+    if len(grouped) > 3:
+        raise ValueError("Revision exceeds three distinct files")
+    for path, instructions in grouped.items():
+        if len(instructions) > 1:
+            print(f"Combining {len(instructions)} corrections for {path}", flush=True)
+    return {path: path + " | " + "\n".join(instructions)
+            for path, instructions in grouped.items()}
+
+
 def revisions(api, state, feedback):
     owners = {}
     for task in state["tasks"]:
@@ -368,9 +419,10 @@ def revisions(api, state, feedback):
             owners.setdefault(name, task)
     if ("app.js" in owners and "expense tracker" in state["goal"].lower()
             and ("storage recovery in app.js failed" in feedback.lower() or
-                 ("app.js" in feedback and "storage" in feedback.lower() and
+                 (not any(STORAGE_TASK in t["assignment"] for t in state["tasks"])
+                  and "app.js" in feedback and "storage" in feedback.lower() and
                   "retry" in feedback.lower() and "isCorrupted" in feedback))
-            and not re.search(r"\.css|\.html|clipping|overflow|misaligned", feedback, re.I)):
+            and not re.search(r"\.css|\.html|clipping|overflow|misaligned|\(2\)|\b2[.)] |multiple blockers", feedback, re.I)):
         print("Routing storage recovery to app.js", flush=True)
         return [(state["id"], owners["app.js"]["team"], "Only fix storage handling. " + feedback[:1200],
                  "app.js | " + STORAGE_FIX)]
@@ -392,27 +444,28 @@ def revisions(api, state, feedback):
               'context need not change. Layout and alignment belong in CSS when possible. '
               'The controller already handles browser verification and screenshots. '
               'Do not create test tasks solely to provide evidence. Only listed paths. '
+              'The controller supplies team assignments and Git contribution evidence. Do not '
+              'assign documentation or code changes to prove who did the work. '
+              'Cover every functional blocker. Combine all fixes for a file in one task. '
               'Exactly one file per task. Preserve unrelated behavior. '
               'Return JSON {"tasks":["file1 | local instructions"]}. '
               + json.dumps(dict(goal=state["goal"], files=list(owners), feedback=feedback)))
     result = []
-    for assignment in api.parse(api.leader(prompt), "tasks", 3):
-        names = workers.targets({"assignment": assignment})
-        if not set(names) <= owners.keys():
-            raise ValueError("Revision exceeds the original file scope")
-        if len(names) != 1 or any(workers.targets({"assignment": r[3]}) == names for r in result):
-            raise ValueError("Expected one unique file per revision assignment")
-        scope = f"Revision for {names[0]} only. Other files are read-only context."
-        if (names[0].endswith(".js") and "expense tracker" in state["goal"].lower()
+    plan = group_corrections(api.parse(api.leader(prompt), "tasks", 3), owners)
+    for name, assignment in plan.items():
+        scope = f"Revision for {name} only. Other files are read-only context."
+        if len(plan) == 1:
+            scope += " Original review for context, including all related blockers: " + feedback[:1800]
+        if (name.endswith(".js") and "expense tracker" in state["goal"].lower()
                 and "loadTransactions" in feedback):
             scope += (" Validate the entire saved value before accepting it. Distinguish a missing key "
                       "from malformed JSON, a non-array or any invalid row. Preserve the original "
                       "bytes and block writes until explicit recovery. Never silently filter rows.")
-        if names[0].endswith(".css") and "390px" in feedback:
+        if name.endswith(".css") and "390px" in feedback:
             scope += (" Check the 390px media query for implicit grid columns from desktop "
                       "spans or explicit placement. Reset child grid placement for one column. "
                       "Keep controls reachable without hiding overflow.")
-        result.append((state["id"], owners[names[0]]["team"], scope, assignment))
+        result.append((state["id"], owners[name]["team"], scope, assignment))
     return result
 
 

@@ -63,6 +63,32 @@ class Integration(unittest.TestCase):
             self.assertEqual(revise.call_args.args[-1], "fix a")
             self.assertEqual(Path("a.py").read_text(), "x=2")
 
+    def test_resume_merged_fixes_and_team_commits(self):
+        import quality
+        self.args.rounds = 0
+        with patch("workers.edit", side_effect=lambda r,p,*a: (r/p[0]).write_text("x=1")), patch(
+                "quality.final", return_value=(False, "Three blockers in a.py")), self.assertRaisesRegex(
+                ValueError, "exhausted"):
+            workers.execute(self.db, self.args, swarm)
+        self.args.action, self.args.mission, self.args.rounds = "resume", 1, 1
+        fixes = '{"tasks":["a.py | preserve input","a.py | atomic append","a.py | safe cents"]}'
+        with patch("swarm.leader", return_value=fixes), patch("workers.edit",
+                side_effect=lambda r,p,*a: (r/p[0]).write_text("x=2")) as edit:
+            workers.execute(self.db, self.args, swarm)
+        edit.assert_called_once()
+        state = swarm.memory(self.db, 1)
+        self.assertEqual(len(state["tasks"]), 3)
+        for detail in ("preserve input", "atomic append", "safe cents"):
+            self.assertIn(detail, state["tasks"][-1]["assignment"])
+        state["tasks"].append(dict(id=4, team=2, assignment="b.py | verify",
+                                   report="Already satisfied: ok " + swarm.git("rev-parse","HEAD")))
+        evidence = quality.team_evidence(swarm, state)
+        self.assertEqual([t["task"] for t in evidence[1]["contributions"]], [1,3])
+        self.assertEqual(evidence[2]["commit_count"], 1)
+        self.assertEqual(evidence[2]["unconfirmed"], [4])
+        self.assertEqual(evidence[1]["contributions"][-1]["commit"], swarm.git("rev-parse","HEAD")[:12])
+        self.assertTrue(state["verdict"].startswith("APPROVED "))
+
     def test_parallel_reviews(self):
         import threading
         rendezvous = threading.Barrier(2, timeout=4)

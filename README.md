@@ -1,8 +1,14 @@
-# Codex Swarms v0.4.4
+# Codex Swarms v0.4.5
 
 Give a clean Git project a goal. Codex proposes up to three teams. One Gemini request per team creates up to three tasks each. Aider edits files using cloud models. The scheduler checks the results, commits them to a local swarm branch and records progress in SQLite. No automatic push or merge.
 
 Independent workers can start Gemini review as soon as each patch is ready, up to --jobs concurrent calls. Commits remain serialized. A reassigned task discards its stale result. Use --jobs 1 to reduce request bursts. CSS reviews include the pre-edit stylesheet for assigned files up to 12,000 characters so the reviewer can see shared selectors.
+
+## Revision planning and team evidence
+
+The controller checks proposed revision paths against mission ownership before scheduling work. Multiple corrections for one path become one assignment. A multi-file request is split by owner with the same instructions scoped to each file. A round can touch up to three distinct files. Resume uses the saved rejection if planning failed on the same commit.
+
+Codex receives team IDs, assignment excerpts and commit IDs from matching Git history. Each team includes a count and up to six sample contributions, retaining early work even after many revisions. Verification without a change does not count as a commit. These records show which scheduled workstreams contributed code. They cannot establish that different models or people wrote it.
 
 ## Storage recovery
 
