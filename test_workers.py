@@ -26,7 +26,7 @@ class Integration(unittest.TestCase):
         swarm.initialize(self.db)
         self.args = SimpleNamespace(action="run", goal="demo", jobs=2, test="syntax",
                                     review=False, groq_free=False)
-        for mock in (patch.dict(os.environ, OPENROUTER_API_KEY="fake", GEMINI_API_KEY="fake",
+        for mock in (patch.dict(os.environ, SWARM_DIRECT="0", OPENROUTER_API_KEY="fake", GEMINI_API_KEY="fake",
                                 GEMINI_MODEL="fake", GROQ_API_KEY="fake"),
                      patch("workers.shutil.which", return_value="aider"),
                      patch("swarm.commander", return_value='{"teams":["lib","ui"]}'),
@@ -102,3 +102,26 @@ class Integration(unittest.TestCase):
         with patch("urllib.request.urlopen", return_value=response), self.assertRaisesRegex(ValueError, "scope"):
             workers.direct_edit(Path.cwd(), ["a.py"], "test", workers.routes(self.args)[0])
         self.assertFalse(Path("other").exists())
+
+    def test_compact_edits(self):
+        root = Path.cwd()
+        Path("a.py").write_text("x=1")
+        route = workers.routes(self.args)[0]
+        with patch("workers.request_file", side_effect=[{"a.py":[["x=1","x=2"]]},
+                                                        ValueError("truncated")]):
+            with self.assertRaisesRegex(ValueError, "truncated"):
+                workers.direct_edit(root, ["a.py","b.py"], "task", route)
+        self.assertEqual(Path("a.py").read_text(), "x=1")
+        with patch("workers.request_file", side_effect=[{"a.py":[["x=1","x=2"]]}, {"b.py":"y=3"}]):
+            workers.direct_edit(root, ["a.py","b.py"], "task", route)
+        self.assertEqual(Path("a.py").read_text(), "x=2")
+        self.assertEqual(Path("b.py").read_text(), "y=3")
+
+    def test_direct_mode_retries_without_aider(self):
+        self.args.jobs = 1
+        with patch.dict(os.environ, SWARM_DIRECT="1"), patch("workers.edit") as aider, \
+                patch("workers.request_file", side_effect=[ValueError("truncated"),
+                                                         {"a.py":"x=1"}, {"b.py":"y=2"}]):
+            workers.execute(self.db, self.args, swarm)
+            aider.assert_not_called()
+            self.assertIsNone(swarm.pending(swarm.memory(self.db, 1)))
